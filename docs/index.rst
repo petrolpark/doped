@@ -1,10 +1,8 @@
 .. image:: https://github.com/SMTG-Bham/doped/actions/workflows/test.yml/badge.svg
    :target: https://github.com/SMTG-Bham/doped/actions
-.. .. image:: https://readthedocs.org/projects/doped/badge/?version=latest&style=flat
-..    :target: https://doped.readthedocs.io/en/latest/
 .. image:: https://img.shields.io/pypi/v/doped
    :target: https://pypi.org/project/doped
-.. image:: https://img.shields.io/conda/vn/conda-forge/doped.svg
+.. image:: https://img.shields.io/conda/vn/conda-forge/doped?label=conda
    :target: https://anaconda.org/conda-forge/doped
 .. image:: https://img.shields.io/pypi/dm/doped
    :target: https://pypi.org/project/doped
@@ -14,6 +12,17 @@
 .. raw:: html
 
    <br><br>
+
+.. workshop-announcement: start; remove after 16 Dec 2026
+
+.. note::
+   **Workshop:** Computational Methods for Defects in Solids, Cambridge, UK, 6–8 Jan 2027. Talk abstracts due
+   23 Nov; registration open until 16 Dec.
+   `Details <https://aichemy.ac.uk/event/computational-methods-for-defects-in-solids-workshop/>`__
+
+.. workshop-announcement: end
+.. raw:: html
+
    <img src="https://raw.githubusercontent.com/SMTG-Bham/doped/develop/docs/Images/doped_v2_logo.png" align="right" width="200" alt="Schematic of a doped (defect-containing) crystal, inspired by the biological analogy to (semiconductor) doping." title="Schematic of a doped (defect-containing) crystal, inspired by the biological analogy to (semiconductor) doping.">
 
 
@@ -40,7 +49,7 @@ All features and functionality are fully-customisable:
 
 - **Supercell Generation**: Generate an optimal supercell, maximising periodic image separation for the minimum number of atoms (computational cost).
 - **Defect Generation**: Generate defect supercells and likely charge states from chemical intuition.
-- **Calculation I/O**: Automatically write inputs & parse calculations (``VASP`` & other DFT/force-field codes).
+- **Calculation I/O**: Automatically write inputs & parse calculations (``VASP`` & other QM/DFT/force-field codes).
 - **Chemical Potentials**: Determine relevant competing phases for chemical potential limits, with automated calculation setup, parsing and analysis.
 - **Defect Analysis**: Automatically parse calculation outputs to compute defect formation energies, finite-size corrections (FNV & eFNV), symmetries, degeneracies, transition levels, etc.
 - **Thermodynamic Analysis**: Compute (non-)equilibrium Fermi levels, defect/carrier concentrations etc. as functions of annealing/cooling temperature, chemical potentials, full inclusion of metastable states etc.
@@ -59,15 +68,14 @@ Example **(c)** Kumagai-Oba (eFNV) finite-size correction plot, **(d)** defect f
 **(e)** chemical potential / stability region, **(f)** Fermi level vs. annealing temperature, **(g)**
 defect/carrier concentrations vs. annealing temperature and **(h)** Fermi level / carrier concentration
 heatmap plots from ``doped``. Automated plots of **(i,j)** single-particle eigenvalues and **(k)** site
-displacements from DFT supercell calculations. See the
-`JOSS paper <https://doi.org/10.21105/joss.06433>`__ for more details.
+displacements from supercell calculations. See the `JOSS paper <https://doi.org/10.21105/joss.06433>`__
+for more details.
 
 Installation
 ============
 ``doped`` can be installed via PyPI (``pip install doped``) or ``conda`` if preferred
-(``conda install -c conda-forge doped; pip install pydefect``), and further instructions for setting up
-``POTCAR`` files with ``pymatgen`` (needed for input file generation), if not already done, are provided
-on the :ref:`Installation` page.
+(``conda install -c conda-forge doped``), and further instructions for setting up ``POTCAR`` files with ``pymatgen``
+(needed for input file generation), if not already done, are provided on the :ref:`Installation` page.
 
 Citation
 ========
@@ -102,12 +110,51 @@ given on the |ShakeNBreakDocs|.
 
 .. _theory paper: https://www.nature.com/articles/s41524-023-00973-1
 
-.. image:: https://raw.githubusercontent.com/SMTG-Bham/ShakeNBreak/main/docs/SnB_Supercell_Schematic_PES_2sec_Compressed.gif
+.. image:: https://raw.githubusercontent.com/SMTG-Bham/ShakeNBreak/main/docs/Images/SnB_Supercell_Schematic_PES_2sec_Compressed.gif
 
 Studies using ``doped``, so far
 ===============================
 
+- N\.-R. Skogemyr **First-Principles Defect Thermodynamics of MgSnN₂: Origin and Suppression of Unintentional n-Type Conductivity** `MSc Thesis, Linköping University <https://urn.kb.se/resolve?urn=urn:nbn:se:liu:diva-224510>`__ 2026
+- R\. Claes, A. G. Squires and D. O. Scanlon **Resonant doping design for ternary n-type oxides: the case of CdSnO₃** `ChemRxiv <https://doi.org/10.26434/chemrxiv.15012056/v1>`__ 2026
+- S\. Jeon, A. Soon and Y. Shin **Defect Chemistry of Hafnia-Based Ferroelectrics under Oxide-Electrode Constraints** `arXiv <https://doi.org/10.48550/arXiv.2611.02317>`__ 2026
+- L\. Shi et al. **Defect compensation-limited carrier tuning reveals sulfur vacancy tolerance and an n-type growth window in β-AgBiS₂** `Journal of Materials Chemistry A <https://doi.org/10.1039/D6TA06121D>`__ 2026
+- C\. Morel et al. **Mechanochemically Disordered Li₂Ta₂OCl₁₀ Oxyhalide Unlocks Superionic Conductivity (>10 mS.cm⁻¹)** `Advanced Energy Materials <https://doi.org/10.1002/aenm.71736>`__ 2026
+- M\. J. Brady et al. **High Defect Formation Energies Limit Ionic Conductivity in Na₃Ga₂Li₃F₁₂ and Na₃Al₂Li₃F₁₂** `Chemistry of Materials <https://doi.org/10.1021/acs.chemmater.6c01542>`__ 2026
+- N\. Singh, V. Agarwal and D. Ghosh **Deep Learning the Defect Landscape: Long-Timescale Vacancy Dynamics in Lead-Free Double Perovskites** `ACS Applied Energy Materials <https://doi.org/10.1021/acsaem.6c02409>`__ 2026
+- H\. Lee et al. **Identification and Structural Decomposition of Hidden Defect Configurations: A Case Study of Charged Oxygen Divacancies in HfO₂** `arXiv <https://doi.org/10.48550/arXiv.2610.04892>`__ 2026
+- L\. D. Salzer et al. **DFT reveals why Mo substitution enables multi-electron redox in Wadsley–Roth Mo** :sub:`x` **W** :sub:`1-x` **Nb₁₂O₃₃** `Journal of Materials Chemistry A <https://doi.org/10.1039/D6TA05468D>`__ 2026
+- M\. W. Swift et al. **Copper–vacancy center in gallium oxide: A telecom quantum defect** `Applied Physics Letters <https://doi.org/10.1063/5.0350234>`__ 2026
+- K\. Li, J. Yang, Y. Zhai and H. Li **Disentangling cation–polyanion coupling reveals which anion motion dominates cation transport in solid electrolytes** `Nature Communications <https://doi.org/10.1038/s41467-026-77273-x>`__ 2026
+- J\. Yi et al. **Thermal cycling–induced nitriding increases energy-storage density in titanate ferroelectric films** `Science <https://doi.org/10.1126/science.aeb5274>`__ 2026
+- J\. Zhou et al. **Antimony sulfide photovoltaics with high open-circuit voltage not limited by self-trapped excitons** `Nature Communications <https://doi.org/10.1038/s41467-026-76845-1>`__ 2026
+- X\. Pan et al. **Understanding the Origins of Self-Recoverable Mechanoluminescence for Rational Materials Design** `Journal of the American Chemical Society <https://doi.org/10.1021/jacs.6c07144>`__ 2026
+- D\. Sutarma and P. Kratzer **Facet-Dependent Electronic Properties and Interfacial Point Defect Interactions in WS₂/ZnO Heterostructures** `arXiv <https://doi.org/10.48550/arXiv.2607.25999>`__ 2026
+- A\. S. Hauck, M. Jin and B. R. Tuttle **Nonradiative carrier capture by point defects in irradiated GaN** `Journal of Applied Physics <https://doi.org/10.1063/5.0325688>`__ 2026
+- X\. Lei et al. **Enhanced antibonding coupling enables optical transparency in p-type semiconductors by orbital engineering** `Applied Physics Letters <https://doi.org/10.1063/5.0342323>`__ 2026
+- L\.-B. Paşca, H. J. Snaith and V. L. Deringer **Data-driven atomistic modelling of hybrid halide perovskite passivation** `arXiv <https://doi.org/10.48550/arXiv.2607.05321>`__ 2026
+- R\. Claes, P. P. Russell, A. G. Squires and D. O. Scanlon **Optimizing the Thermoelectric Performance of the Earth-Abundant Layered Phosphide BaCuP through Defect Engineering** `ChemRxiv <https://doi.org/10.26434/chemrxiv.15005826/v1>`__ 2026
+- G\. Pustorino et al. **Multi-ion defect model for space-charge layer formation at LiPON/Li** :sub:`x` **V** :sub:`2` **O** :sub:`5` **electrochemical interfaces** `npj Computational Materials <https://doi.org/10.1038/s41524-026-02182-y>`__ 2026
 - A\. G. Squires, S. R. Kavanagh, A. Walsh and D. O. Scanlon **Guidelines for robust and reproducible point defect simulations in crystals** `Nature Reviews Materials <https://doi.org/10.1038/s41578-025-00879-y>`__ 2026
+- H\. Jang et al. **A Unified Mechanism for Strain- and Anneal-Induced Oxygen-Vacancy Behavior in Oxide Semiconductors** `Chemistry of Materials <https://doi.org/10.1021/acs.chemmater.6c00577>`__ 2026
+- M\. A. Fadla, M. Grüning and L. Stella **Universal Stability of Ga Split Vacancies across α-, β-, and κ-Ga₂O₃ Polymorphs: A Machine-Learning Accelerated Study** `arXiv <https://doi.org/10.48550/arXiv.2605.28743>`__ 2026
+- N\. Kawashima and S. Botti **Intrinsic Point Defects and Frenkel Pair Formation in Photovoltaic Absorber Zn₃P₂: Regulating p-type Conductivity through Growth and Annealing Conditions** `arXiv <https://doi.org/10.48550/arXiv.2605.23479>`__ 2026
+- M\. Birare, A. Dębski, W. Gąsior and W. Gierlotka **Defect Thermodynamics and the Intrinsic Stability Window of Mg₃Sb₂** `Metals <https://doi.org/10.3390/met16050558>`__ 2026
+- D\. Halbing et al. **Oxygen Vacancy Evolution at Li** :sub:`x` **V** :sub:`2` **O** :sub:`5` **/LiPON Solid State Electrochemical Interfaces Using Depth Resolved Cathodoluminescence Spectroscopy** `ACS Applied Materials & Interfaces <https://doi.org/10.1021/acsami.5c25104>`__ 2026
+- K\. Li et al. **Resonant Doping in Binary Sb(V)-oxide Sb₂O₅ for High-Mobility Transparent Conductors** `ChemRxiv <https://doi.org/10.26434/chemrxiv.15001890/v1>`__ 2026
+- R\. Wu & J. J. Acton, S. Wang and A. M. Ganose **On the possibility of hybrid chalcogenide perovskite photovoltaics** `arXiv <https://doi.org/10.48550/arXiv.2604.06555>`__ 2026
+- P\. Panagis Filippatos, T. J. P. Irons, N. Kuganathan and A. Chroneos **First-principles calculations of quantum defects in bulk WS₂: Effect of carbon doping in spin-photon interfaces** `Physical Review B <https://doi.org/10.1103/d3bx-gnhq>`__ 2026
+- P\. Panagis Filippatos and A. Chroneos **Carbon substitutional spin defects in bulk hBN using r2SCAN** `Low Temperature Physics <https://doi.org/10.1063/10.0043202>`__ 2026
+- N\. Singh et al. **Data-driven discovery of high-performance quaternary chalcogenide photovoltaics** `Physical Review Applied <https://doi.org/10.1103/r77p-wl3l>`__ 2026
+- S\. Meher, M. Dey and A\. K. Singh **Origin of Bright Quantum Emissions with a High Debye-Waller Factor in Silicon Nitride** `Nano Letters <https://doi.org/10.1021/acs.nanolett.5c06190>`__ 2026
+- B\. Bakhit et al. **HfO₂-based memristive synapses with asymmetrically extended p-n heterointerfaces for highly energy-efficient neuromorphic hardware** `Science Advances <https://doi.org/10.1126/sciadv.aec2324>`__ 2026
+- M\. Saminathan et al. **Interplay between Cu Delocalization and Bonding Anisotropy on the Thermoelectric Performance of Double-Cation Chalcohalides CuBiSeX₂ (X = Cl, Br)** `ACS Applied Energy Materials <https://doi.org/10.1021/acsaem.6c00087>`__ 2026
+- A\. Zhang et al. **Theoretical insight into the strategy for high electron carrier concentration in Bi₂WO₆ with intrinsic point defects** `Physical Review B <https://doi.org/10.1103/jkj7-dnqj>`__ 2026
+- L\. Zhang, M. Zhou and A. M. Ganose **Dopability limits in Al-rich AlGaN alloys for far-UVC LEDs** `arXiv <https://doi.org/10.48550/arXiv.2603.16310>`__ 2026
+- X\. Wang, I. Mosquera-Lois and A. Walsh **Multi-fidelity Machine Learning Interatomic Potentials for Charged Point Defects** `arXiv <https://doi.org/10.48550/arXiv.2603.05238>`__ 2026
+- R\. Claes et al. **Screening ASb₂O₆ (A = Mg, Ca, Sr, Ba, or Cd) for High-Performance Transparent Conducting Oxides** `Chemistry of Materials <https://doi.org/10.1021/acs.chemmater.6c00854>`__ 2026
+- S\. Ling et al. **Investigations of Defect Physics and Quenching Effect for Optimizing n-type Carrier Concentration in CuWO** :sub:`4` **Photocatalyst** `Inorganic Chemistry <https://doi.org/10.1021/acs.inorgchem.5c05718>`__ 2026
+- W\. Yang et al. **Electronic origins of p-type transparent conductivity in SrCu₂O₂** `Applied Physics Letters <https://doi.org/10.1063/5.0324820>`__ 2026
 - G\. Arora et al. **Development of interatomic potential and effect of ordering on defect properties in CrMnV** `Journal of Applied Physics <https://doi.org/10.1063/5.0302848>`__ 2025
 - A\. Abudulimu et al. **Radiative Defects in Chloride-Activated CdSe Thin Films** `ACS Energy Letters <https://doi.org/10.1021/acsenergylett.5c03191>`__ 2026
 - H\. Ma, J. E. McLeod and C. Stampfl **Toward tunable carrier polarity in monolayer ZrS₂: A hybrid functional study of intrinsic and extrinsic defects** `Physical Review B <https://doi.org/10.1103/spjk-wj13>`__ 2026
@@ -115,10 +162,10 @@ Studies using ``doped``, so far
 - A\. Lannerd et al. **Thermodynamics of proton insertion across the perovskite-brownmillerite transition in La** :sub:`0.5` **Sr** :sub:`0.5` **CoO** :sub:`3-δ` `Physical Review Materials <https://doi.org/10.1103/tgp7-n673>`__ 2026
 - L\. Tian et al. **Optical Spectroscopic Determination of Photoexcited Small-Polaron Hopping in Transition Metal Oxide Photocatalysts** `Chemical Science <https://doi.org/10.1039/D5SC08101G>`__ 2026
 - M\. Biswas et al. **Unified Graph-based Interatomic Potential for Perovskite Structure Optimization** `Journal of Chemical Information and Modeling <https://doi.org/10.1021/acs.jcim.5c01611>`__ 2026
+- M\. E. Turiansky et al. **Machine Learning Phonon Spectra for Fast and Accurate Optical Lineshapes of Defects** `ACS Nano <https://doi.org/10.1021/acsnano.5c15446>`__ 2026
 - S\. R. Kavanagh **Identifying Split Vacancy Defects with Machine-Learned Foundation Models and Electrostatics** `JPhys Energy <https://doi.org/10.1088/2515-7655/ade916>`__ 2025
 - R\. Claes, A. G. Squires and D. O. Scanlon **Establishing Doping Limits for ZnGa₂O₄ for Ultra Wide Bandgap Semiconductor Applications** `ACS Applied Materials & Interfaces <https://doi.org/10.1021/acsami.5c19146>`__ 2025
 - T\. Oikawa et al. **Semi-automated estimation of hydrogenic initial states for localized Wannier functions** `arXiv <https://arxiv.org/abs/2512.19900>`__ 2025
-- J\. Zhou et al. **Breaking the 800 mV open-circuit voltage barrier in antimony sulfide photovoltaics** `arXiv <https://doi.org/10.48550/arXiv.2512.18100>`__ 2025
 - K\. Talit et al. **Structural and electronic properties of Ti- and Ca-doped hexagonal TbInO₃** `Physical Review Materials <https://doi.org/10.1103/hww6-snlj>`__ 2025
 - I\. Mosquera-Lois and A. Walsh **Dynamic Vacancy Levels in CsPbCl₃ Obey Equilibrium Defect Thermodynamics** `PRX Energy <https://doi.org/10.1103/dxmb-8s96>`__ 2025
 - B\. I. J. Johnston et al. **Enhanced cycling stability of LiNiO₂ cathodes through a Mg/W dual-cation modification strategy** `Journal of Materials Chemistry A <https://doi.org/10.1039/D5TA05316A>`__ 2025
@@ -129,9 +176,8 @@ Studies using ``doped``, so far
 - P\. Deng et al. **Carbon Interstitial Diffusion in 3C-SiC: Role of Charge-State Transitions and Entropy** `Advanced Theory and Simulations <https://doi.org/10.1002/adts.202501088>`__ 2025
 - P\. Panagis Filippatos et al. **Ab initio investigation of the Cr substitutional defect in α-quartz for quantum applications** `Journal of Applied Physics <https://doi.org/10.1063/5.0303245>`__ 2025
 - P\. Panagis Filippatos, A. Chroneos and N. Kelaidis **A first-principles investigation of halogen doped diamond and its application to quantum technologies** `Journal of Applied Physics <https://doi.org/10.1063/5.0279139>`__ 2025
-- P\. Panagis Filippatos, T. J. P. Irons and K. Inzani **Revisiting intrinsic spin defects in hexagonal boron nitride with r2SCAN** `arXiv <http://dx.doi.org/10.48550/arXiv.2509.09002>`__ 2025
+- P\. Panagis Filippatos, T. J. P. Irons and K. Inzani **Revisiting intrinsic spin defects in hexagonal boron nitride with r2SCAN** `arXiv <https://dx.doi.org/10.48550/arXiv.2509.09002>`__ 2025
 - M\. A. Fadla et al. **Tailoring the Electronic Properties of Monoclinic (In** :sub:`x` **Al** :sub:`1-x` **)₂O₃ Alloys via Substitutional Donors and Acceptors** `Physical Review Materials <https://doi.org/10.1103/78f8-j9m2>`__ 2025
-- M\. E. Turiansky et al. **Machine Learning Phonon Spectra for Fast and Accurate Optical Lineshapes of Defects** `arXiv <https://arxiv.org/abs/2508.09113>`__ 2025
 - C\. López et al. **Chalcogen Vacancies Rule Charge Recombination in Pnictogen Chalcohalide Solar-Cell Absorbers** `ACS Energy Letters <https://pubs.acs.org/doi/10.1021/acsenergylett.5c01267>`__ 2025
 - K\. Ogawa et al. **Defect Tolerance via External Passivation in the Photocatalyst SrTiO₃:Al** `Journal of the American Chemical Society <https://doi.org/10.1021/jacs.5c07104>`__ 2025
 - M\. S. Islam et al. **Diffusion Characteristics of Ru and Oxygen Vacancies in Ta₂O₅ for Resistive Random Access Memory Devices: A Density Functional Theory Investigation** `Advanced Electronic Materials <https://doi.org/10.1002/aelm.202500128>`__ 2025
@@ -164,7 +210,7 @@ Studies using ``doped``, so far
 - S\. Hachmioune et al. **Exploring the Thermoelectric Potential of MgB₄: Electronic Band Structure, Transport Properties, and Defect Chemistry** `Chemistry of Materials <https://doi.org/10.1021/acs.chemmater.4c00584>`__ 2024
 - Y\. Zeng et al. **Role of carbon in α-Al2O3:C crystals investigated with first-principles calculations and experiment** `Ceramics International <https://doi.org/10.1016/j.ceramint.2024.12.512>`__ 2024
 - X\. Wang et al. **Four-electron negative-U vacancy defects in antimony selenide** `Physical Review B <https://journals.aps.org/prb/abstract/10.1103/PhysRevB.108.134102>`__ 2023
-- Y\. Kumagai et al. **Alkali Mono-Pnictides: A New Class of Photovoltaic Materials by Element Mutation** `PRX Energy <http://dx.doi.org/10.1103/PRXEnergy.2.043002>`__ 2023
+- Y\. Kumagai et al. **Alkali Mono-Pnictides: A New Class of Photovoltaic Materials by Element Mutation** `PRX Energy <https://dx.doi.org/10.1103/PRXEnergy.2.043002>`__ 2023
 - S\. M. Liga & S. R. Kavanagh, A. Walsh, D. O. Scanlon, G. Konstantatos **Mixed-Cation Vacancy-Ordered Perovskites (Cs₂Ti** :sub:`1–x` **Sn** :sub:`x` **X₆; X = I or Br): Low-Temperature Miscibility, Additivity, and Tunable Stability** `Journal of Physical Chemistry C <https://doi.org/10.1021/acs.jpcc.3c05204>`__ 2023
 - A\. T. J. Nicolson et al. **Cu₂SiSe₃ as a promising solar absorber: harnessing cation dissimilarity to avoid killer antisites** `Journal of Materials Chemistry A <https://doi.org/10.1039/D3TA02429F>`__ 2023
 - Y\. W. Woo, Z. Li, Y-K. Jung, J-S. Park, A. Walsh **Inhomogeneous Defect Distribution in Mixed-Polytype Metal Halide Perovskites** `ACS Energy Letters <https://doi.org/10.1021/acsenergylett.2c02306>`__ 2023
@@ -192,15 +238,14 @@ for computational defect modelling, given the many steps and complexities involv
 be directly output to lightweight ``json(.gz)`` files be shared in open-access repositories upon 
 publication, along with relevant raw computational data. It is also helpful to use the ``doped`` summary 
 functions to tabulate key quantities in Supplementary Information files. See the 
-`Open Science <https://doped.readthedocs.io/en/latest/Tips.html#open-science-and-reproducibility>`__
-section of the docs Tips page for details.
+:ref:`Open Science <Tips:Open Science and Reproducibility>` section of the docs Tips page for details.
 
 
 Acknowledgements
 ================
 
 ``doped`` (née ``DefectsWithTheBoys``) has benefitted from feedback from many users, in particular
-members of the `Scanlon <http://davidscanlon.com/>`_ and
+members of the `Scanlon <https://davidscanlon.com/>`_ and
 `Walsh <https://wmd-group.github.io/>`_ research groups who have / are using it in their work.
 Direct contributors are listed in the GitHub ``Contributors`` sidebar; including `Seán Kavanagh <https://sam-lab.net>`__,
 Alex Squires, Irea Mosquera-Lois, Sefer Bora Lisesivdin, Sheharyar Pervez, Atharva Anturkar, Adair Nicolson, Alex
@@ -259,6 +304,8 @@ Thanks to `Chaoqun Zhang <https://github.com/Warlocat>`__ for uploading the
    :maxdepth: 1
 
    Contributing
+   Supported_Codes
+   Adding_Calculators
    Code_Compatibility
    changelog_link
    doped on GitHub <https://github.com/SMTG-Bham/doped>

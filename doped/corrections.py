@@ -4,27 +4,33 @@ systems.
 
 The charge-correction methods implemented are:
 
-1. Extended FNV (eFNV) / Kumagai correction for isotropic and anistropic
-   systems. This is the recommended default as it works regardless of system
-   (an)isotropy, has a more efficient implementation and tends to be more
-   robust in cases of small supercells.
+1. Extended FNV (eFNV) / Kumagai correction for isotropic and anisotropic
+   systems. This is the recommended default as it has a more efficient
+   implementation and tends to be more robust in cases of small supercells.
    Includes:
 
-       a) anisotropic PC energy.
-       b) potential alignment by atomic site averaging outside Wigner Seitz
-          radius.
+       a) anisotropic point-charge (PC) energy (optionally multiple PCs).
+       b) potential alignment by averaging atomic site potential differences,
+          in a sampling region away from the defect.
 
-2. Freysoldt (FNV) correction for isotropic systems. Only recommended if eFNV
-   correction fails for some reason. Includes:
+2. Freysoldt (FNV) correction for isotropic and anisotropic systems (with
+   anisotropic screening treated as in ``sxdefectalign``). Only recommended if
+   eFNV correction is not possible. Includes:
 
-       a) point-charge (PC) energy.
-       b) potential alignment by planar averaging.
+       a) anisotropic point-charge energy.
+       b) potential alignment by planar averaging the volumetric potential
+          difference, in planar regions furthest from the defect.
 
 If you use the corrections implemented in this module, please cite:
 
-    Kumagai and Oba, Phys. Rev. B. 89, 195205 (2014) for the eFNV correction
+    Kumagai and Oba, Phys. Rev. B. 2014 for the eFNV correction
     or
     Freysoldt, Neugebauer, and Van de Walle, Phys. Rev. Lett. 2009 for FNV.
+
+The required electrostatic potential inputs (planar-averaged potentials for
+FNV, atomic-site potentials for eFNV) can be provided as calculator-agnostic
+:class:`~doped.io.outputs.CalculationOutputs` objects, or directly as ``VASP``
+``LOCPOT``/``OUTCAR`` outputs.
 
 **Note**: Ideally, the "defect site" used for all charge corrections should
 actually be the centre of the localised charge in the defect supercell. Usually
@@ -35,13 +41,14 @@ centre-of-charge sites are close enough that any resulting quantitative error
 in the correction is negligible. However, in cases where we have large
 finite-size correction values, this can be significant. If some efficient
 methods for determining the centroid of charge difference between bulk/defect
-LOCPOTs (for FNV) or bulk/defect site potentials (for eFNV) were developed,
-they should be used here.
+planar-averaged electrostatic potentials (e.g. ``LOCPOT`` with ``VASP``) (for
+FNV) or bulk/defect site potentials (for eFNV) were developed, they should be
+used here.
 """
 
 import contextlib
-import os
 import warnings
+from itertools import combinations
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -53,41 +60,36 @@ from pymatgen.core.periodic_table import Element
 from pymatgen.io.vasp.outputs import Locpot, Outcar
 from pymatgen.util.typing import PathLike
 
-from doped.analysis import _convert_dielectric_to_tensor
-from doped.utils.parsing import (
+from doped.core import (
     _get_bulk_supercell,
-    _get_core_potentials_from_outcar_obj,
+    _get_calculation_metadata,
     _get_defect_supercell,
     _get_defect_supercell_frac_coords,
-    get_core_potentials_from_outcar,
-    get_locpot,
-    get_wigner_seitz_radius,
 )
-from doped.utils.plotting import _get_backend, format_defect_name
+from doped.generation import _custom_formatwarning
+from doped.io import get_backend
+from doped.io.outputs import CalculationOutputs
+from doped.utils import vise_handling
+from doped.utils.mappings import get_half_max_face_distance, get_site_mappings
+from doped.utils.plotting import doped_plot_style, format_defect_name
+from doped.utils.supercells import _get_min_image_distance_from_matrix, _get_unwrapped_complex_frac_coords
+
+warnings.formatwarning = _custom_formatwarning
 
 
 def _monty_decode_nested_dicts(d):
     """
-    Recursively find any dictionaries in defect_entry.calculation_metadata,
-    which may be nested in dicts or in lists of dicts, and decode them.
+    Decode any MSON dicts in ``d`` (in place), which may be nested in dicts or
+    lists, tolerating per-key decoding failures.
+
+    Used to ensure ``DefectEntry.calculation_metadata`` is decoded (after
+    reloading from JSON).
     """
     for key, value in d.items():
-        if isinstance(value, dict) and all(k not in value for k in ["@module", "@class"]):
-            _monty_decode_nested_dicts(value)
-        elif (
-            isinstance(value, list)
-            and all(isinstance(i, dict) for i in value)
-            and all(k in i for k in ["@module", "@class"] for i in value)
-        ):
-            try:
-                d[key] = [MontyDecoder().process_decoded(i) for i in value]
-            except Exception as exc:
-                print(f"Failed to decode {key} with error {exc!r}")
-        if isinstance(value, dict) and all(k in value for k in ["@module", "@class"]):
-            try:
-                d[key] = MontyDecoder().process_decoded(value)
-            except Exception as exc:
-                print(f"Failed to decode {key} with error {exc!r}")
+        try:
+            d[key] = MontyDecoder().process_decoded(value)
+        except Exception as exc:
+            print(f"Failed to decode {key} with error {exc!r}")
 
 
 def _check_if_None_and_raise_error_if_so(var, var_name, display_name):
@@ -99,66 +101,94 @@ def _check_if_None_and_raise_error_if_so(var, var_name, display_name):
 
 
 def _get_and_check_metadata(entry, key, display_name):
-    value = entry.calculation_metadata.get(key, None)
+    value = _get_calculation_metadata(entry, key)  # handles renamed (pre-v4.0) metadata keys
     _check_if_None_and_raise_error_if_so(value, display_name, key)
     return value
 
 
-def _check_if_pathlike_and_get_locpot_or_core_pots(
-    locpot_or_outcar: Locpot | Outcar | PathLike | dict,
-    obj_type: str = "locpot",
+def _get_potentials(
+    potentials_input: Locpot | Outcar | PathLike | dict | CalculationOutputs,
+    potential_type: str = "planar",
     dir_type: str = "",
-    total_energy: list | float | None = None,
+    defect_entry=None,
 ):
-    if isinstance(locpot_or_outcar, PathLike):
-        if obj_type == "locpot":
-            return get_locpot(locpot_or_outcar)
-        return get_core_potentials_from_outcar(  # otherwise OUTCAR
-            locpot_or_outcar, dir_type=dir_type, total_energy=total_energy
+    """
+    Get planar-averaged (``potential_type="planar"``) or atomic-site
+    (``"site"``) electrostatic potentials from ``potentials_input``, for
+    finite-size charge corrections.
+
+    Calculator-agnostic inputs (a
+    :class:`~doped.io.outputs.CalculationOutputs` object) are handled here;
+    anything else is a calculator-native input (e.g. a ``LOCPOT``/``OUTCAR``
+    path or object with VASP) and is passed to the ``doped.io`` output-parsing
+    backend's ``get_potentials_from_input()`` function.
+    """
+    if isinstance(potentials_input, CalculationOutputs):
+        if potential_type == "planar":
+            potentials_input.require(
+                "planar_averaged_potentials", task="The FNV (Freysoldt) charge correction"
+            )
+            return potentials_input.planar_averaged_potentials
+        potentials_input.require("site_potentials", task="The eFNV (Kumagai) charge correction")
+        return list(potentials_input.site_potentials)  # type: ignore[arg-type]
+
+    calculation_metadata = getattr(defect_entry, "calculation_metadata", None) or {}
+    entry_energy = None
+    with contextlib.suppress(Exception):  # for cross-checking a supplied OUTCAR against the calculation
+        entry_energy = (
+            defect_entry.sc_entry.energy if dir_type == "defect" else defect_entry.bulk_entry.energy
         )
 
-    if isinstance(locpot_or_outcar, Outcar):
-        return _get_core_potentials_from_outcar_obj(
-            locpot_or_outcar, dir_type=dir_type, total_energy=total_energy
-        )
-
-    if not isinstance(locpot_or_outcar, Locpot | Outcar | dict):
-        raise TypeError(
-            f"`{obj_type}` input must be either a path to a {obj_type.upper()} file or a pymatgen "
-            f"{obj_type.upper()[0]+obj_type[1:]} object, but got {type(locpot_or_outcar)} instead."
-        )
-
-    return locpot_or_outcar
+    return get_backend(calculation_metadata.get("calculator", "vasp")).get_potentials_from_input(
+        potentials_input,
+        potential_type=potential_type,
+        dir_type=dir_type,
+        entry_energy=entry_energy,
+        run_metadata=calculation_metadata.get("run_metadata"),
+    )
 
 
 def get_freysoldt_correction(
     defect_entry,
     dielectric: float | np.ndarray | list | None = None,
-    defect_locpot: PathLike | Locpot | dict | None = None,
-    bulk_locpot: PathLike | Locpot | dict | None = None,
+    defect_planar_averaged_potentials: PathLike | Locpot | dict | CalculationOutputs | None = None,
+    bulk_planar_averaged_potentials: PathLike | Locpot | dict | CalculationOutputs | None = None,
     plot: bool = False,
     filename: PathLike | None = None,
     axis: int | None = None,
     verbose: bool = True,
     style_file: PathLike | None = None,
+    ax: plt.Axes | list[plt.Axes] | np.ndarray | None = None,
     **kwargs,
 ) -> CorrectionResult:
     """
-    Function to compute the `isotropic` Freysoldt (FNV) correction for the
-    input defect_entry.
+    Function to compute the Freysoldt (FNV) correction for the input
+    defect_entry.
 
     This function `does not` add the correction to ``defect_entry.corrections``
     (but the ``defect_entry.get_freysoldt_correction`` method does). If this
     correction is used, please cite Freysoldt's original paper;
     10.1103/PhysRevLett.102.016402.
 
+    Anisotropic dielectric screening is treated as in ``sxdefectalign``, using
+    the full dielectric tensor for the periodic (lattice) energy of the model
+    charge and its planar-averaged long-range potential, and the spherical
+    average of the dielectric tensor for the isolated energy and the G = 0
+    (alignment) term.
+
     The defect coordinates are taken as the relaxed defect site by default
     (``DefectEntry.defect_supercell_site``) -- which is the bulk site for vacancies,
     but this can be overridden with the ``defect_frac_coords`` keyword argument.
 
+    As a general rule of thumb, the charge correction terms should follow
+    relatively consistent trends in terms of magnitudes. A large outlier
+    (easily scanned with |get_formation_energies|) often indicates something
+    unusual/unexpected. See the FNV/eFNV and other finite-size charge
+    correction papers for further details.
+
     Args:
         defect_entry:
-            ``DefectEntry`` object for which to compute the FNV finite-size
+            |DefectEntry| object for which to compute the FNV finite-size
             charge correction.
         dielectric (float or int or 3x1 matrix or 3x3 matrix):
             Total dielectric constants (ionic + static contributions), in the
@@ -166,23 +196,25 @@ def get_freysoldt_correction(
             not necessarily the same as the raw output of a VASP dielectric
             calculation, if an oddly-defined primitive cell is used). If
             ``None``, then the dielectric constant is taken from the
-            ``defect_entry`` ``calculation_metadata`` if available.
-            See https://doped.readthedocs.io/en/latest/GGA_workflow_tutorial.html#dielectric-constant
-            for information on calculating and converging the dielectric
-            constant.
-        defect_locpot:
-            Path to the output VASP LOCPOT file from the defect supercell
-            calculation, or the corresponding ``pymatgen`` ``Locpot`` object,
-            or a dictionary of the planar-averaged potential in the form:
-            ``{i: Locpot.get_average_along_axis(i) for i in [0,1,2]}``.
-            If ``None``, will try to use ``defect_locpot_dict`` from the
-            ``defect_entry`` ``calculation_metadata`` if available.
-        bulk_locpot:
-            Path to the output ``VASP`` ``LOCPOT`` file from the bulk supercell
-            calculation, or the corresponding ``pymatgen`` ``Locpot`` object,
-            or a dictionary of the planar-averaged potential in the form:
-            ``{i: Locpot.get_average_along_axis(i) for i in [0,1,2]}``.
-            If ``None``, will try to use ``bulk_locpot_dict`` from the
+            ``defect_entry`` ``calculation_metadata`` if available. See the
+            |Dielectric Constant| tutorial section for information on
+            calculating and converging the dielectric constant.
+        defect_planar_averaged_potentials:
+            The planar-averaged electrostatic potential from the defect
+            supercell calculation, as a dictionary in the form:
+            ``{i: 1D array of potential along axis i, for i in [0,1,2]}``
+            (i.e. ``{i: Locpot.get_average_along_axis(i)}`` with VASP), a
+            :class:`~doped.io.outputs.CalculationOutputs` object with
+            ``planar_averaged_potentials``, a path to the output VASP
+            ``LOCPOT`` file, or the corresponding ``pymatgen`` ``Locpot``
+            object. If ``None``, will try to use
+            ``defect_planar_averaged_potentials`` from the ``defect_entry``
+            ``calculation_metadata`` if available.
+        bulk_planar_averaged_potentials:
+            The planar-averaged electrostatic potential from the bulk supercell
+            calculation, in any of the formats accepted for
+            ``defect_planar_averaged_potentials`` above. If ``None``, will
+            try to use ``bulk_planar_averaged_potentials`` from the
             ``defect_entry`` ``calculation_metadata`` if available.
         plot (bool):
             Whether to plot the FNV electrostatic potential plots (for
@@ -201,11 +233,19 @@ def get_freysoldt_correction(
             Path to a ``.mplstyle`` file to use for the plot. If ``None``
             (default), uses the default ``doped`` style
             (from ``doped/utils/doped.mplstyle``).
+        ax (plt.Axes, list[plt.Axes]):
+            ``matplotlib`` ``Axes`` to plot onto (e.g. for multi-panel
+            figures), rather than creating a new figure, in which case the
+            parent ``Figure`` of the ``Axes`` is returned. If ``axis`` is
+            ``None`` (all three axes plotted), a list/array of three ``Axes``
+            (for the a, b and c axes, in order) should be given (note that the
+            shared y-axis of the default three-panel figure is not applied to
+            user-provided ``Axes``), otherwise a single ``Axes``.
+            Default: None.
         **kwargs:
-            Additional kwargs to pass to
-            ``pymatgen.analysis.defects.corrections.freysoldt.get_freysoldt_correction``
-            (e.g. ``energy_cutoff``, ``mad_tol``, ``q_model``, ``step``,
-            ``defect_frac_coords``).
+            Additional kwargs to pass to the ``pymatgen-analysis-defects``
+            ``get_freysoldt_correction`` function (e.g. ``energy_cutoff``,
+            ``mad_tol``, ``q_model``, ``defect_frac_coords``).
 
     Returns:
         ``CorrectionResults`` (summary of the corrections applied and
@@ -218,22 +258,29 @@ def get_freysoldt_correction(
 
     if dielectric is None:
         dielectric = _get_and_check_metadata(defect_entry, "dielectric", "Dielectric constant")
-    dielectric = _convert_dielectric_to_tensor(dielectric)
 
-    defect_locpot = defect_locpot or _get_and_check_metadata(
-        defect_entry, "defect_locpot_dict", "Defect LOCPOT"
+    defect_planar_averaged_potentials = defect_planar_averaged_potentials or _get_and_check_metadata(
+        defect_entry, "defect_planar_averaged_potentials", "Defect planar-averaged potentials"
     )
-    bulk_locpot = bulk_locpot or _get_and_check_metadata(defect_entry, "bulk_locpot_dict", "Bulk LOCPOT")
+    bulk_planar_averaged_potentials = bulk_planar_averaged_potentials or _get_and_check_metadata(
+        defect_entry, "bulk_planar_averaged_potentials", "Bulk planar-averaged potentials"
+    )
 
-    defect_locpot = _check_if_pathlike_and_get_locpot_or_core_pots(defect_locpot, obj_type="locpot")
-    bulk_locpot = _check_if_pathlike_and_get_locpot_or_core_pots(bulk_locpot, obj_type="locpot")
+    defect_planar_averaged_potentials = _get_potentials(
+        defect_planar_averaged_potentials, dir_type="defect", defect_entry=defect_entry
+    )
+    bulk_planar_averaged_potentials = _get_potentials(
+        bulk_planar_averaged_potentials, dir_type="bulk", defect_entry=defect_entry
+    )
 
     fnv_correction = freysoldt.get_freysoldt_correction(
         q=defect_entry.charge_state,
         dielectric=dielectric,
-        defect_locpot=defect_locpot,
-        bulk_locpot=bulk_locpot,
-        lattice=_get_defect_supercell(defect_entry).lattice if isinstance(defect_locpot, dict) else None,
+        defect_locpot=defect_planar_averaged_potentials,  # ``pymatgen`` (VASP-named) argument names
+        bulk_locpot=bulk_planar_averaged_potentials,
+        lattice=_get_defect_supercell(defect_entry).lattice
+        if isinstance(defect_planar_averaged_potentials, dict)
+        else None,
         defect_frac_coords=kwargs.pop(
             "defect_frac_coords", _get_defect_supercell_frac_coords(defect_entry)
         ),  # _relaxed_ defect coords (except for vacancies)
@@ -246,27 +293,29 @@ def get_freysoldt_correction(
     if not plot and filename is None:
         return fnv_correction
 
-    with contextlib.suppress(Exception):
-        from shakenbreak.plotting import _install_custom_font
-
-        _install_custom_font()  # in case not installed already
-
     axis_label_dict = {0: r"$a$-axis", 1: r"$b$-axis", 2: r"$c$-axis"}
-    if axis is None:
-        fig, axs = plt.subplots(1, 3, sharey=True, figsize=(12, 3.5), dpi=600)
-        for direction in range(3):
-            plot_FNV(
+    axes = None if ax is None else list(np.asarray(ax, dtype=object).ravel())  # Axes, or list/array
+    if axes is not None and len(axes) != (num_axes := 3 if axis is None else 1):
+        raise ValueError(
+            f"Got {len(axes)} `Axes` with `ax`, but {num_axes} are required "
+            f"({'one per a/b/c axis, as `axis` is None' if axis is None else 'as `axis` is set'})."
+        )
+
+    directions = range(3) if axis is None else [axis]
+    with doped_plot_style(style_file):
+        if axes is None and axis is None:
+            _fig, axes = plt.subplots(1, 3, sharey=True, figsize=(12, 3.5), dpi=600)
+        for i, direction in enumerate(directions):
+            plotted_ax = plot_FNV(
                 fnv_correction.metadata["plot_data"][direction],
-                ax=axs[direction],
+                ax=None if axes is None else axes[i],
                 title=axis_label_dict[direction],
                 style_file=style_file,
             )
-    else:
-        plot_FNV(fnv_correction.metadata["plot_data"][axis], title=axis_label_dict[axis])
-        fig = plt.gcf()
+    fig = plotted_ax.figure.figure  # root parent figure (of the user-provided ``ax``, if given)
 
     if filename:
-        plt.savefig(filename, bbox_inches="tight", transparent=True, backend=_get_backend(filename))
+        fig.savefig(filename, bbox_inches="tight", transparent=True)
 
     return fnv_correction, fig
 
@@ -301,19 +350,16 @@ def plot_FNV(plot_data, title=None, ax=None, style_file=None):
 
     x = plot_data["pot_plot_data"]["x"]
     v_R = plot_data["pot_plot_data"]["Vr"]
-    dft_diff = plot_data["pot_plot_data"]["dft_diff"]
+    diff = plot_data["pot_plot_data"]["dft_diff"]
     short_range = plot_data["pot_plot_data"]["short_range"]
     check = plot_data["pot_plot_data"]["check"]
     C = plot_data["pot_plot_data"]["shift"]
 
-    style_file = style_file or f"{os.path.dirname(__file__)}/utils/doped.mplstyle"
-    plt.style.use(style_file)  # enforce style, as style.context currently doesn't work with jupyter
-    with plt.style.context(style_file):
+    with doped_plot_style(style_file):
         if ax is None:
-            plt.close("all")  # close any previous figures
-            fig, ax = plt.subplots()
+            _fig, ax = plt.subplots()
         (line1,) = ax.plot(x, v_R, c="black", zorder=1, label="FNV long-range model ($V_{lr}$)")
-        (line2,) = ax.plot(x, dft_diff, c="red", label=r"$\Delta$(Locpot)")
+        (line2,) = ax.plot(x, diff, c="red", label=r"$\Delta$(Locpot)")
         (line3,) = ax.plot(
             x,
             short_range,
@@ -329,8 +375,8 @@ def plot_FNV(plot_data, title=None, ax=None, style_file=None):
         ax.legend(handles=[line4, poly_coll], loc=8)  # bottom middle legend
 
         ax.set_xlim(round(x[0]), round(x[-1]))
-        ymin = min(*v_R, *dft_diff, *short_range)
-        ymax = max(*v_R, *dft_diff, *short_range)
+        ymin = min(*v_R, *diff, *short_range)
+        ymax = max(*v_R, *diff, *short_range)
         ax.set_ylim(-0.2 + ymin, 0.2 + ymax)
         ax.set_xlabel(r"Distance along axis ($\AA$)")
         ax.set_ylabel("Potential (V)")
@@ -345,10 +391,11 @@ def plot_FNV(plot_data, title=None, ax=None, style_file=None):
 def get_kumagai_correction(
     defect_entry,
     dielectric: float | np.ndarray | list | None = None,
+    point_charges: list[tuple[float, np.ndarray | list]] | None = None,
     defect_region_radius: float | None = None,
     excluded_indices: list[int] | None = None,
-    defect_outcar: PathLike | Outcar | None = None,
-    bulk_outcar: PathLike | Outcar | None = None,
+    defect_site_potentials: PathLike | Outcar | CalculationOutputs | None = None,
+    bulk_site_potentials: PathLike | Outcar | CalculationOutputs | None = None,
     plot: bool = False,
     filename: PathLike | None = None,
     verbose: bool = True,
@@ -381,12 +428,19 @@ def get_kumagai_correction(
     example on doped docs Tips page.
 
     The defect coordinates are taken as the relaxed defect site by default
-    (``DefectEntry.defect_supercell_site``) -- which is the bulk site for vacancies,
-    but this can be overridden with the ``defect_coords`` keyword argument.
+    (``DefectEntry.defect_supercell_site``) -- which is the bulk site for
+    vacancies, but this can be overridden with the ``defect_coords`` keyword
+    argument.
+
+    As a general rule of thumb, the charge correction terms should follow
+    relatively consistent trends in terms of magnitudes. A large outlier
+    (easily scanned with |get_formation_energies|) often indicates something
+    unusual/unexpected. See the FNV/eFNV and other finite-size charge
+    correction papers for further details.
 
     Args:
-        defect_entry (DefectEntry):
-            ``DefectEntry`` object for which to compute the Kumagai finite-size
+        defect_entry (|DefectEntry|):
+            |DefectEntry| object for which to compute the Kumagai finite-size
             charge correction.
         dielectric (float or int or 3x1 matrix or 3x3 matrix):
             Total dielectric constants (ionic + static contributions), in the
@@ -394,30 +448,44 @@ def get_kumagai_correction(
             not necessarily the same as the raw output of a VASP dielectric
             calculation, if an oddly-defined primitive cell is used). If
             ``None``, then the dielectric constant is taken from the
-            ``defect_entry`` ``calculation_metadata`` if available.
-            See https://doped.readthedocs.io/en/latest/GGA_workflow_tutorial.html#dielectric-constant
-            for information on calculating and converging the dielectric
-            constant.
+            ``defect_entry`` ``calculation_metadata`` if available. See the
+            |Dielectric Constant| tutorial section for information on
+            calculating and converging the dielectric constant.
+        point_charges (list[tuple[float, ArrayLike]]):
+            List of ``(charge, frac_coords)`` pairs specifying multiple point
+            charges for the defect (e.g. for the constituents of a defect
+            complex), used in place of the default single point charge (total
+            defect charge at ``DefectEntry.defect_supercell_site`` /
+            ``defect_coords``). The charges must sum to the defect charge
+            state. The point charges are unwrapped to a single (minimum image)
+            configuration, and the potential sampling region is then defined by
+            the distance to the nearest point charge (so
+            ``defect_region_radius`` applies around each). Default is ``None``
+            (single point charge).
         defect_region_radius (float):
-            Radius of the defect region (in Å). Sites outside the defect
-            region are used for sampling the electrostatic potential far
-            from the defect (to obtain the potential alignment).
-            If ``None`` (default), uses the Wigner-Seitz radius of the
-            supercell.
+            Radius of the defect region (in Å). Sites outside the defect region
+            are used for sampling the electrostatic potential far from the
+            defect (to obtain the potential alignment). If ``None`` (default),
+            uses half the largest distance between parallel cell faces (as in
+            ``pydefect``), reduced as necessary (with a warning) to ensure at
+            least 3 sites in the sampling region.
         excluded_indices (list):
             List of site indices (in the defect supercell) to exclude from
             the site potential sampling in the correction calculation/plot.
             If ``None`` (default), no sites are excluded.
-        defect_outcar (PathLike or Outcar):
-            Path to the output ``VASP`` ``OUTCAR`` file from the defect
-            supercell calculation, or the corresponding ``pymatgen`` ``Outcar``
-            object. If ``None``, will try to use the ``defect_site_potentials``
-            from the ``defect_entry`` ``calculation_metadata`` if available.
-        bulk_outcar (PathLike or Outcar):
-            Path to the output ``VASP`` ``OUTCAR`` file from the bulk supercell
-            calculation, or the corresponding ``pymatgen`` ``Outcar`` object.
-            If ``None``, will try to use the ``bulk_site_potentials``
-            from the ``defect_entry`` ``calculation_metadata`` if available.
+        defect_site_potentials (PathLike, |Outcar| or CalculationOutputs):
+            The atomic-site electrostatic potentials from the defect supercell
+            calculation, as a :class:`~doped.io.outputs.CalculationOutputs`
+            object with ``site_potentials``, a path to the output ``VASP``
+            ``OUTCAR`` file, or the corresponding ``pymatgen`` |Outcar| object.
+            If ``None``, will try to use the ``defect_site_potentials`` from
+            the ``defect_entry`` ``calculation_metadata`` if available.
+        bulk_site_potentials (PathLike, |Outcar| or CalculationOutputs):
+            The atomic-site electrostatic potentials from the bulk supercell
+            calculation, in any of the formats accepted for
+            ``defect_site_potentials`` above. If ``None``, will try to use
+            the ``bulk_site_potentials`` from the ``defect_entry``
+            ``calculation_metadata`` if available.
         plot (bool):
             Whether to plot the Kumagai site potential plots (for
             manually checking the behaviour of the charge correction here).
@@ -430,43 +498,33 @@ def get_kumagai_correction(
             Path to a mplstyle file to use for the plot. If ``None`` (default),
             uses the default ``doped`` style (from doped/utils/doped.mplstyle).
         **kwargs:
-            Additional kwargs to pass to
-            ``pydefect.corrections.efnv_correction.ExtendedFnvCorrection``
-            (e.g. ``charge``, ``defect_region_radius``, ``defect_coords``).
+            Additional kwargs for the eFNV correction calculation (e.g.
+            ``defect_coords``, ``accuracy``).
 
     Returns:
         ``CorrectionResults`` (summary of the corrections applied and
         metadata), and the ``matplotlib`` ``Figure`` object if ``plot`` is
         ``True``.
     """
-    from doped import suppress_logging
-
-    with suppress_logging(), warnings.catch_warnings():  # avoid vise warning suppression and INFO messages
-        try:
-            from pydefect.analyzer.calc_results import CalcResults
-            from pydefect.analyzer.defect_structure_comparator import DefectStructureComparator
-            from pydefect.corrections.efnv_correction import ExtendedFnvCorrection, PotentialSite
-            from pydefect.corrections.ewald import Ewald
-            from pydefect.corrections.site_potential_plotter import SitePotentialMplPlotter
-            from pydefect.defaults import defaults
-            from pydefect.util.error_classes import SupercellError
-
-        except ImportError as exc:
-            raise ImportError(
-                "To use the Kumagai (eFNV) charge correction, you need to install pydefect. "
-                "You can do this by running `pip install pydefect`."
-            ) from exc
+    with vise_handling():  # avoid vise issues (warning suppression, logging, Windows bug)
+        from pydefect.analyzer.calc_results import CalcResults
+        from pydefect.corrections.efnv_correction import ExtendedFnvCorrection, PotentialSite
+        from pydefect.corrections.ewald import Ewald
+        from pydefect.corrections.site_potential_plotter import SitePotentialMplPlotter
+        from pydefect.defaults import defaults
+        from pydefect.util.error_classes import SupercellError
 
     def doped_make_efnv_correction(
         charge: float,
         calc_results: CalcResults,
         perfect_calc_results: CalcResults,
         dielectric_tensor: np.ndarray,
+        defect_coords: np.ndarray | list,
         defect_region_radius: float | None = None,
-        defect_coords: np.ndarray | list | None = None,
         accuracy: float = defaults.ewald_accuracy,
         unit_conversion: float = 180.95128169876497,
         excluded_indices: list | None = None,
+        point_charges: list[tuple[float, np.ndarray | list]] | None = None,
     ):
         r"""
         This is a modified version of ``pydefect``\'s ``make_efnv_correction``
@@ -474,52 +532,145 @@ def get_kumagai_correction(
         defect region radius to be adjusted (e.g. in cases of layered
         materials, where often the defect charge is localised to one layer, so
         we likely want to adjust the defect region radius to ensure that only
-        `other` layers are used for the sampling (plateau) region).
+        `other` layers are used for the sampling (plateau) region), and to
+        allow the model charge to be split over multiple point charges (e.g.
+        over the constituent point defects of a defect complex), with the
+        sampling region then defined by the distance to the nearest point
+        charge.
 
-        If defect_region_radius is not specified, then the ``pydefect`` default
-        (which is the Wigner-Seitz region of the supercell) is used.
+        If ``defect_region_radius`` is not specified, then the ``pydefect``
+        default (half the largest distance between parallel cell faces) is
+        used, reduced as necessary (with a warning) to ensure at least 3 sites
+        in the sampling region.
         """
         if calc_results.structure.lattice != perfect_calc_results.structure.lattice:
             raise SupercellError("The lattice constants for defect and perfect models are different")
-        structure_analyzer = DefectStructureComparator(
-            calc_results.structure, perfect_calc_results.structure
-        )
-        if defect_coords is None:
-            defect_coords = structure_analyzer.defect_center_coord
         lattice = calc_results.structure.lattice
         sites, rel_coords = [], []
 
+        point_charges = point_charges or [(charge, defect_coords)]
+        site_charges = np.array([q for q, _fc in point_charges], dtype=float)
+        if not np.isclose(site_charges.sum(), charge):
+            raise ValueError(
+                f"The sum of the supplied point charges ({site_charges.sum():+.3f}) does not match the "
+                f"defect charge state ({charge:+.3f})."
+            )
+        charge_coords = np.array(
+            _get_unwrapped_complex_frac_coords(lattice, [fc for _q, fc in point_charges])
+        )  # unwrap to a single (minimum image) configuration, i.e. the isolated complex geometry
+        half_min_image_dist = _get_min_image_distance_from_matrix(lattice.matrix) / 2
+        for i, j in combinations(range(len(site_charges)), 2):
+            pair_dist = np.linalg.norm(lattice.get_cartesian_coords(charge_coords[j] - charge_coords[i]))
+            if pair_dist < 0.1:  # pair term is finite as pair_dist -> 0, but likely an input error
+                raise ValueError(
+                    f"Point charges {i} and {j} are (near-)coincident ({pair_dist:.2f} Å apart), so "
+                    f"should likely be combined into a single point charge."
+                )
+            if pair_dist > half_min_image_dist:
+                warnings.warn(
+                    f"Point charges {i} and {j} are {pair_dist:.2f} Å apart, which is more than half the "
+                    f"minimum image distance of the supercell ({half_min_image_dist:.2f} Å), so the "
+                    f"multiple point charge model (and eFNV correction) may be unreliable."
+                )
+
         excluded_indices = [] if excluded_indices is None else [int(i) for i in excluded_indices]
 
-        for d, p in structure_analyzer.atom_mapping.items():
-            if d not in excluded_indices:
+        mapping = get_site_mappings(
+            calc_results.structure, perfect_calc_results.structure, threshold=np.inf
+        )
+
+        for _d_to_p_dist, d, p in mapping:
+            if d not in excluded_indices and not any(i is None for i in [d, p]):
                 specie = str(calc_results.structure[d].specie)
                 frac_coords = calc_results.structure[d].frac_coords
-                distance, _ = lattice.get_distance_and_image(defect_coords, frac_coords)
+                # sampling distance is to the nearest point charge (i.e. the defect site, by default):
+                distance = min(lattice.get_distance_and_image(c, frac_coords)[0] for c in charge_coords)
                 pot = calc_results.potentials[d] - perfect_calc_results.potentials[p]
                 sites.append(PotentialSite(specie, distance, pot, None))
-                coord = calc_results.structure[d].frac_coords
-                rel_coords.append([x - y for x, y in zip(coord, defect_coords, strict=False)])
+                rel_coords.append((frac_coords - charge_coords).tolist())  # (N_charges, 3)
 
-        ewald = Ewald(lattice.matrix, dielectric_tensor, accuracy=accuracy)
-        point_charge_correction = -ewald.lattice_energy * charge**2 if charge else 0.0
+        # evaluate the Ewald sums in the eps^-1/2-scaled frame, where the dielectric is the identity (with
+        # potentials scaled by 1/sqrt(det(eps))), for efficiency and accuracy (w/pydefect Ewald defaults)
+        eigvals, eigvecs = np.linalg.eigh((dielectric_tensor + dielectric_tensor.T) / 2)
+        ewald = Ewald(lattice.matrix @ (eigvecs * eigvals**-0.5) @ eigvecs.T, np.eye(3), accuracy=accuracy)
+        unit_conversion /= np.sqrt(np.prod(eigvals))
 
+        # Monkey-patch pydefect Ewald functions to vectorise the calculations (otherwise can be slow):
+        from scipy.special import erfc
+
+        def ewald_real(self, include_self: bool, shift: list[float]) -> float:
+            R = np.asarray(list(self.r_lattice_set(include_self, shift)))  # (N, 3)
+            rMr = np.einsum("ij,jk,ik->i", R, self.epsilon_inv, R)
+            root = np.sqrt(rMr)
+            return np.sum(erfc(self.mod_ewald_param * root) / root) / (4 * np.pi * self.root_epsilon)
+
+        def ewald_rec(self, coord) -> float:
+            cart_coord = coord @ self.lattice
+            G = np.asarray(list(self.g_lattice_set()))  # (N, 3)
+            gEg = np.einsum("ij,jk,ik->i", G, self.dielectric_tensor, G)
+            phase = np.cos(G @ cart_coord)
+            return np.sum(np.exp(-gEg / (4 * self.mod_ewald_param**2)) / gEg * phase) / self.volume
+
+        # (multi-site) PC correction: -E_latt·Σqᵢ² - Σ_{i<j} qᵢqⱼ[φ_per(r_ij) - φ_iso(r_ij)]
+        Ewald.ewald_real = ewald_real
+        Ewald.ewald_rec = ewald_rec
+        point_charge_correction = (  # -E_latt·Σqᵢ²
+            -ewald.lattice_energy * sum(q**2 for q in site_charges) if any(site_charges) else 0.0
+        )
+        for i, j in combinations(range(len(site_charges)), 2):  # multiple charges: pair interactions
+            rel_ij = (charge_coords[j] - charge_coords[i]).tolist()
+            # direct (isolated) Coulomb interaction of the pair, subtracted from the periodic interaction:
+            isolated_pot = 1 / (4 * np.pi * np.linalg.norm(np.dot(rel_ij, ewald.lattice)))  # eps-scaled
+            point_charge_correction -= (
+                site_charges[i] * site_charges[j] * (ewald.atomic_site_potential(rel_ij) - isolated_pot)
+            )  # qᵢqⱼ[φ_per(r_ij) - φ_iso(r_ij)]
+
+        site_distances = np.array([site.distance for site in sites])
+        if not site_distances.size:
+            raise ValueError("No matched atomic sites are available for eFNV potential sampling.")
         if defect_region_radius is None:
-            defect_region_radius = get_wigner_seitz_radius(lattice)
+            defect_region_radius = get_half_max_face_distance(lattice)
+            min_sampled = min(3, len(site_distances))  # ensure >= 3 sampled sites (e.g. slabs with vacuum)
+            if np.count_nonzero(site_distances > defect_region_radius) < min_sampled:
+                # reduce to just below the 3rd-furthest site distance (with tolerance for equal distances):
+                defect_region_radius = np.sort(site_distances)[-min_sampled] - 1e-3
+                warnings.warn(
+                    f"Fewer than {min_sampled} atomic sites lie outside the default eFNV defect region "
+                    f"radius, so it has been reduced to {defect_region_radius:.2f} Å to include at least "
+                    f"{min_sampled} sites in the potential sampling region."
+                )
+        elif (num_sampled := np.count_nonzero(site_distances > defect_region_radius)) == 0:
+            raise ValueError(
+                f"No atomic sites lie outside the supplied eFNV `defect_region_radius` "
+                f"({defect_region_radius:.2f} Å), so the potential alignment cannot be computed. Use a "
+                f"smaller `defect_region_radius`, or the default (None)."
+            )
+        elif num_sampled < 3:
+            warnings.warn(
+                f"Only {num_sampled} atomic site{'s lie' if num_sampled > 1 else ' lies'} outside the "
+                f"supplied eFNV `defect_region_radius` ({defect_region_radius:.2f} Å), so the potential "
+                f"alignment may be unreliable."
+            )
 
         for site, rel_coord in zip(sites, rel_coords, strict=False):
             if site.distance > defect_region_radius:
-                if charge == 0:
+                if not any(site_charges):
                     site.pc_potential = 0
                 else:
-                    site.pc_potential = ewald.atomic_site_potential(rel_coord) * charge * unit_conversion
+                    site.pc_potential = (
+                        sum(
+                            q * ewald.atomic_site_potential(rc)
+                            for q, rc in zip(site_charges, rel_coord, strict=True)
+                        )
+                        * unit_conversion
+                    )
 
         return ExtendedFnvCorrection(
             charge=charge,
             point_charge_correction=point_charge_correction * unit_conversion,
             defect_region_radius=defect_region_radius,
             sites=sites,
-            defect_coords=tuple(defect_coords),
+            defect_coords=tuple(charge_coords.mean(axis=0)),  # centroid (defect site, by default)
         )
 
     # ensure calculation_metadata are decoded in case defect_dict was reloaded from json
@@ -528,24 +679,14 @@ def get_kumagai_correction(
 
     if dielectric is None:
         dielectric = _get_and_check_metadata(defect_entry, "dielectric", "Dielectric constant")
-    dielectric = _convert_dielectric_to_tensor(dielectric)
 
     core_potentials_dict = {}
-    for key, outcar in zip(["defect", "bulk"], [defect_outcar, bulk_outcar], strict=False):
-        total_energy = []
-        with contextlib.suppress(Exception):
-            total_energy.append(
-                defect_entry.sc_entry.energy if key == "defect" else defect_entry.bulk_entry.energy
-            )
-            total_energy.append(
-                defect_entry.calculation_metadata["run_metadata"][f"{key}_vasprun_dict"]["output"][
-                    "ionic_steps"
-                ][-1]["electronic_steps"][-1]["e_0_energy"]
-            )
-
-        if outcar is not None:
-            core_potentials_dict[key] = _check_if_pathlike_and_get_locpot_or_core_pots(
-                outcar, obj_type="outcar", dir_type=key, total_energy=total_energy
+    for key, site_potentials in zip(
+        ["defect", "bulk"], [defect_site_potentials, bulk_site_potentials], strict=False
+    ):
+        if site_potentials is not None:
+            core_potentials_dict[key] = _get_potentials(
+                site_potentials, potential_type="site", dir_type=key, defect_entry=defect_entry
             )
         else:
             core_potentials_dict[key] = _get_and_check_metadata(
@@ -566,7 +707,7 @@ def get_kumagai_correction(
     bulk_supercell = _get_bulk_supercell(defect_entry).copy()
     bulk_supercell.remove_oxidation_states()  # pydefect needs structure without oxidation states
     if bulk_supercell.lattice != defect_supercell.lattice:  # pydefect will crash
-        # check if the difference is tolerable (< 0.01 Å)
+        # check if the difference is tolerable (< 0.01 Å)
         if not np.allclose(bulk_supercell.lattice.matrix, defect_supercell.lattice.matrix, atol=1e-2):
             warnings.warn(
                 f"Bulk and defect supercells have different lattices, and so the eFNV (Kumagai) "
@@ -583,22 +724,27 @@ def get_kumagai_correction(
         potentials=core_potentials_dict["bulk"],
     )
 
+    # _relaxed_ defect coords (except for vacancies) by default:
+    defect_coords = kwargs.pop("defect_coords", _get_defect_supercell_frac_coords(defect_entry))
     efnv_correction = doped_make_efnv_correction(
         charge=defect_entry.charge_state,
         calc_results=defect_calc_results_for_eFNV,
         perfect_calc_results=bulk_calc_results_for_eFNV,
-        dielectric_tensor=dielectric,
-        defect_coords=kwargs.pop(
-            "defect_coords", _get_defect_supercell_frac_coords(defect_entry)
-        ),  # _relaxed_ defect coords (except for vacancies)
+        dielectric_tensor=freysoldt._get_dielectric_tensor(dielectric),
+        defect_coords=defect_coords,
         defect_region_radius=defect_region_radius,
         excluded_indices=excluded_indices,
+        point_charges=point_charges,
         **kwargs,
     )
     kumagai_correction_result = CorrectionResult(
         correction_energy=efnv_correction.correction_energy,
         metadata={"pydefect_ExtendedFnvCorrection": efnv_correction},
     )
+    if point_charges:  # store multiple point charge model, for reproducibility
+        kumagai_correction_result.metadata["point_charges"] = [
+            (float(q), np.asarray(fc, dtype=float).tolist()) for q, fc in point_charges
+        ]
 
     if verbose:
         print(
@@ -608,19 +754,12 @@ def get_kumagai_correction(
     if not plot and filename is None:
         return kumagai_correction_result
 
-    with contextlib.suppress(Exception):
-        from shakenbreak.plotting import _install_custom_font
-
-        _install_custom_font()  # in case not installed already
-
     spp = SitePotentialMplPlotter.from_efnv_corr(
         title=f"{format_defect_name(defect_entry.name, False)} -- eFNV Site Potentials",
         efnv_correction=efnv_correction,
     )
-    style_file = style_file or f"{os.path.dirname(__file__)}/utils/doped.mplstyle"
-    plt.style.use(style_file)  # enforce style, as style.context currently doesn't work with jupyter
-    with plt.style.context(style_file):
-        plt.close("all")  # close any previous figures
+    with doped_plot_style(style_file):
+        plt.figure()  # new current figure for pydefect's pyplot-based plotting
         spp.construct_plot()
         fig = spp.plt.gcf()
         ax = fig.gca()
@@ -646,9 +785,8 @@ def get_kumagai_correction(
             )
             for label in labels
         ]
-        dummy_h = Element("H")  # dummy element to check if valid symbol
         labels = [
-            label + r" ($V_{defect} - V_{bulk}$)" if dummy_h.is_valid_symbol(label) else label
+            label + r" ($V_{defect} - V_{bulk}$)" if Element.is_valid_symbol(label) else label
             for label in labels
         ]
 
@@ -659,9 +797,10 @@ def get_kumagai_correction(
         ]
         ax.legend_.remove()
         ax.legend(handles, labels, loc="best", borderaxespad=0, fontsize=8)
-        ax.set_xlabel(f"Distance from defect ({spp._x_unit})", size=spp._mpl_defaults.label_font_size)
+        x_label = "Distance from nearest PC" if point_charges else "Distance from defect"
+        ax.set_xlabel(f"{x_label} ({spp._x_unit})", size=spp._mpl_defaults.label_font_size)
 
     if filename:
-        spp.plt.savefig(filename, bbox_inches="tight", transparent=True, backend=_get_backend(filename))
+        fig.savefig(filename, bbox_inches="tight", transparent=True)
 
     return kumagai_correction_result, fig

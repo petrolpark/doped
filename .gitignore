@@ -22,6 +22,10 @@ pypi_packaging.sh
 dist/
 build/
 
+# Virtual environments
+.venv/
+venv/
+
 # Local notes & testing folder
 JOSS/
 local_doped_testing/
@@ -51,6 +55,14 @@ examples/MgO/SnB/*.sh
 examples/MgO/Bulk_relax/*INCAR
 examples/MgO/Bulk_relax/*KPOINTS
 
+# FHI-aims test data (kept locally, too large to track in git)
+tests/data/aims/
+
 # Cursor files
 .cursor/
+.cursorrules
 CLAUDE.md
+.claude/
+.rtk/
+# Added by code-review-graph
+.code-review-graph/

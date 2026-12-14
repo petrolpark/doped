@@ -29,7 +29,7 @@ If errors occur during parsing of defect calculations, ``doped`` will try to inf
 the origin of the parsing failure (e.g. ``Parsing failed for [...] with the same error: ...``).
 Depending on what the error is, this error message on its own may not be very helpful. In these cases, it's
 worth trying to parse one or two of these failing defect calculations individually, using the
-|DefectsParser| :meth:`~doped.analysis.DefectParser.from_paths()` method
+|DefectsParser| :meth:`~doped.parsing.DefectParser.from_paths()` method
 (``defect_path="...", bulk_path="...", ...``), which should give a more verbose error traceback.
 
 .. note::
@@ -44,10 +44,10 @@ Mis-matching Bulk and Defect Supercells
 When parsing defect calculations with ``doped``, if you provide bulk and defect supercells which do not
 match, you will see the following warning:
 
-    Detected atoms far from the defect site (>X Å) with major displacements (>0.5 Å) in the defect
+    Detected atoms far from the defect site (>X Å) with major displacements (>0.5 Å) in the defect
     supercell. This likely indicates a mismatch between the bulk and defect supercell definitions or an
     unconverged supercell size, both of which could cause errors in parsing. The mean displacement of the
-    following species, at sites far from the determined defect position, is >0.5 Å: ...
+    following species, at sites far from the determined defect position, is >0.5 Å: ...
 
 This can sometimes happen due to the use of a bulk supercell which does not match the atomic positions of
 the defect supercell, but is symmetry-equivalent by a translation and/or rotation. This causes issues for
@@ -90,7 +90,7 @@ using something like:
 
 .. code:: python
 
-    from doped.analysis import DefectsParser
+    from doped.parsing import DefectsParser
     from doped.thermodynamics import DefectThermodynamics
 
     dp_1 = DefectsParser("Defects_Calcs_Supercell_1", bulk_path="Bulk_Supercell_1", dielectric=dielectric)
@@ -123,23 +123,6 @@ that it is rebuilt with the new ``numpy`` C API:
   pip install pymatgen
 
 
-``spglib`` Errors/Warnings
---------------------------
-A known issue with ``spglib`` is that it can give unnecessary errors or warnings similar to:
-
-.. code:: python
-
-  spglib: ssm_get_exact_positions failed (attempt=0).
-  spglib: No point group was found (line 405, ...).
-  ...
-  spglib: ssm_get_exact_positions failed (attempt=4).
-  spglib: get_bravais_exact_positions_and_lattice failed
-  spglib: ref_get_exact_structure_and_symmetry failed.
-
-Typically this can be fixed by updating to ``spglib>=2.5`` with ``pip install --upgrade spglib``.
-
-.. see doped_spglib_warnings.ipynb
-
 ``ShakeNBreak``
 -------------------
 
@@ -149,16 +132,18 @@ For issues relating to the ``ShakeNBreak`` part of the defect calculation workfl
 Installation
 ------------
 
-For any issues relating to installation, please see the `Installation`_ page.
+For any issues relating to installation, please see the :doc:`Installation` page.
 
+
+.. _errors_with_python_scripts:
 
 Errors with ``Python`` Scripts
 ------------------------------
 The recommended usage of ``doped`` is through interactive python sessions, such as with Jupyter notebooks,
-``IPython`` or an IDE (e.g. ``PyCharm`` or ``VSCode``), as shown in the ``doped`` `tutorials`_.
+``IPython`` or an IDE (e.g. ``PyCharm`` or ``VSCode``), as shown in the ``doped`` :doc:`tutorials <Tutorials>`.
 However, it is possible to also use ``doped`` through ``Python`` scripts if preferred.
-Due to the use of the ``multiprocessing`` module in ``doped.generation``, ``doped.vasp`` and
-``doped.analysis``, you need to use the proper syntax for running ``Python`` scripts, with
+Due to the use of the ``multiprocessing`` module in ``doped.generation``, ``doped.io.vasp.inputs`` and
+``doped.parsing``, you need to use the proper syntax for running ``Python`` scripts, with
 ``if __name__ == '__main__':...``
 
 A simple example script of generating the intrinsic defects and writing the VASP input files (all with
@@ -167,14 +152,15 @@ default settings – in reality you likely need to customise some options!) woul
 .. code:: python
 
     from pymatgen.core.structure import Structure
-    from doped import generation, vasp
+    from doped.generation import DefectsGenerator
+    from doped.io.vasp.inputs import DefectsSet
 
     def generate_and_write_vasp_files():
         primitive_struct = Structure.from_file("prim_POSCAR")
         # generate defects:
-        defect_gen = generation.DefectsGenerator(primitive_struct)
+        defect_gen = DefectsGenerator(primitive_struct)
         # generate VASP input files:
-        defects_set = vasp.DefectsSet(defect_gen)
+        defects_set = DefectsSet(defect_gen)
         defects_set.write_files()
 
     if __name__ == '__main__':
@@ -198,11 +184,7 @@ If you do not use the ``if __name__ == '__main__':...`` syntax, you may encounte
         To fix this issue, refer to the "Safe importing of main module"
         section in https://docs.python.org/3/library/multiprocessing.html
 
-.. _tutorials: https://doped.readthedocs.io/en/latest/Tutorials.html
-
 .. NOTE::
     If you run into any issues using ``doped`` that aren't addressed above, please post your issue on the
     `doped MatSci community forum <https://matsci.org/c/doped/70>`__; see
     `instructions here <https://matsci.org/t/questions-related-to-doped/66448>`__.
-
-.. _Installation: https://doped.readthedocs.io/en/latest/Installation.html

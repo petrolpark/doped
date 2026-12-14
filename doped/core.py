@@ -5,50 +5,50 @@ Core functions and classes for defects in doped.
 import collections
 import contextlib
 import warnings
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Union
+from collections.abc import Iterable
+from functools import cached_property
+from math import comb
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from monty.serialization import dumpfn, loadfn
-from pymatgen.analysis.bond_valence import BVAnalyzer
 from pymatgen.analysis.defects import core, thermo, utils
-from pymatgen.analysis.structure_matcher import ElementComparator, SpeciesComparator
-from pymatgen.entries.computed_entries import ComputedEntry, ComputedStructureEntry
+from pymatgen.core.bond_valence import BVAnalyzer
+from pymatgen.core.entries import ComputedEntry, ComputedStructureEntry
 from pymatgen.io.vasp.outputs import Locpot, Outcar, Procar, Vasprun
 from pymatgen.util.typing import PathLike
 from scipy.constants import value as constants_value
 from scipy.stats import sem
 
-from doped import _doped_obj_properties_methods, get_mp_context
-from doped.utils.efficiency import Composition, Element, PeriodicSite, Structure, StructureMatcher
+from doped.io.outputs import CalculationOutputs
+from doped.utils import (
+    _doped_obj_properties_methods,
+    _signed_charge,
+    get_mp_context,
+    vise_handling,
+    warn_once,
+)
+from doped.utils.efficiency import (
+    Composition,
+    Element,
+    PeriodicSite,
+    Structure,
+    StructureMatcher_scan_stol,
+    cache_species,
+)
+from doped.utils.mappings import get_matching_site
+
+_kB = constants_value("Boltzmann constant in eV/K")
 
 if TYPE_CHECKING:
+    import matplotlib as mpl
+    import plotly.graph_objects as go
     from matplotlib.pyplot import Figure
+    from pydefect.analyzer.band_edge_states import BandEdgeStates
 
-    from doped import suppress_logging
 
-    with suppress_logging(), warnings.catch_warnings():  # type: ignore
-        try:
-            from pydefect.analyzer.band_edge_states import BandEdgeStates
-        except ImportError:
-            warnings.warn(
-                "pydefect is required for performing the eFNV correction and eigenvalue/orbital analysis, "
-                "and can be installed with `pip install pydefect`."
-            )
+_mp = get_mp_context()  # https://github.com/python/cpython/pull/100229
 
-mp = get_mp_context()  # https://github.com/python/cpython/pull/100229
-
-_orientational_degeneracy_warning = (
-    "The defect supercell has been detected to possibly have a non-scalar matrix expansion, "
-    "which could be breaking the cell periodicity and possibly preventing the correct _relaxed_ "
-    "point group symmetries (and thus orientational degeneracies) from being automatically determined.\n"
-    "This will not affect defect formation energies / transition levels, but can be important for "
-    "concentrations/doping/Fermi level behaviour (10.1039/D2FD00043A, 10.1039/D3CS00432E, "
-    "10.1038/s41578-025-00879-y ...).\n"
-    "You can manually check (and edit) the computed defect point symmetries and corresponding "
-    "orientational degeneracy factors by inspecting/editing the calculation_metadata['relaxed point "
-    "symmetry'] and degeneracy_factors['orientational degeneracy'] attributes."
-)
 
 _falling_back_to_common_oxi_states_warning = (
     "Oxidation states could not be guessed. The most common oxidation state for each element will be "
@@ -59,128 +59,168 @@ _falling_back_to_common_oxi_states_warning = (
 )
 
 
-@dataclass
 class DefectEntry(thermo.DefectEntry):
     """
-    Subclass of ``pymatgen.analysis.defects.thermo.DefectEntry`` with
-    additional attributes used by ``doped``.
+    ``doped`` |DefectEntry| object, representing a single calculation of a
+    defect, in a given charge state and supercell.
 
-    Core Attributes:
-        defect:
-            ``doped``/``pymatgen`` defect object corresponding to the defect
-            in the entry.
-        charge_state:
-            Charge state of the defect.
-        sc_entry:
-            ``pymatgen`` ``ComputedStructureEntry`` for the `defect` supercell.
-        sc_defect_frac_coords:
-            The fractional coordinates of the defect in the supercell.
-        bulk_entry:
-            ``pymatgen`` ``ComputedEntry`` for the bulk supercell reference.
-            Required for calculating the defect formation energy.
-        corrections:
-            A dictionary of energy corrections which are summed and added to
-            the defect formation energy.
-        corrections_metadata:
-            A dictionary that acts as a generic container for storing
-            information about how the corrections were calculated. Only used
-            for debugging and plotting purposes.
-
-    Parsing Attributes:
-        calculation_metadata:
-            A dictionary of calculation parameters and data, used to perform
-            charge corrections and compute formation energies.
-        degeneracy_factors:
-            A dictionary of degeneracy factors contributing to the total
-            degeneracy of the defect species (such as spin and configurational
-            degeneracy etc). This is an important factor in the defect
-            concentration equation (https://doi.org/10.1039/D2FD00043A,
-            https://doi.org/10.1038/s41578-025-00879-y,
-            https://doi.org/10.1039/D3CS00432E), and so affects the output of
-            the defect concentration / Fermi level functions. Spin and
-            configurational (geometry) degeneracy factors are automatically
-            determined by ``doped`` during parsing (for details, see the
-            ``spin_degeneracy_from_vasprun()``,
-            ``get_orientational_degeneracy`` and
-            ``point_symmetry_from_defect_entry`` functions), but can also be
-            edited in ``DefectEntry.degeneracy_factors``.
-            For discussion, see:
-            https://doped.readthedocs.io/en/latest/Tips.html#spin
-
-    Generation Attributes:
-        name:
-            The ``doped``-generated name of the defect entry. See docstrings
-            of ``DefectsGenerator`` for the doped naming algorithm.
-        conventional_structure:
-            Conventional cell structure of the host according to the Bilbao
-            Crystallographic Server (BCS) definition, used to determine defect
-            site Wyckoff labels and multiplicities.
-        conv_cell_frac_coords:
-            Fractional coordinates of the defect in the conventional cell.
-        equiv_conv_cell_frac_coords:
-            Symmetry-equivalent defect positions in fractional coordinates of
-            the conventional cell.
-        _BilbaoCS_conv_cell_vector_mapping:
-            A vector mapping the lattice vectors of the ``spglib``-defined
-            conventional cell to that of the Bilbao Crystallographic Server
-            definition (for most space groups the definitions are the same).
-        wyckoff:
-            Wyckoff label of the defect site.
-        charge_state_guessing_log:
-            A log of the input & computed values used to determine charge state
-            probabilities.
-        defect_supercell:
-            ``pymatgen`` ``Structure`` object of the defect supercell.
-        defect_supercell_site:
-            ``pymatgen`` ``PeriodicSite`` object of the defect in the defect
-            supercell.
-        equivalent_supercell_sites:
-            List of ``pymatgen`` ``PeriodicSite`` objects of
-            symmetry-equivalent defect sites in the defect supercell.
-        bulk_supercell:
-            ``pymatgen`` ``Structure`` object of the bulk (pristine,
-            defect-free) supercell.
+    While |Defect| defines a defect type (in terms of its site(s) and host
+    structure, independent of charge state or supercell), ``DefectEntry``
+    represents a `calculation` of a defect; in a specific charge state and
+    supercell, along with the associated calculation settings & metadata,
+    results (energies, structures, eigenvalues etc.), finite-size charge
+    corrections, degeneracy factors etc. These are the objects used to compute
+    defect formation energies and concentrations (see |DefectThermodynamics|).
     """
 
-    # core attributes:
-    defect: "Defect"
-    charge_state: int
-    sc_entry: ComputedStructureEntry
-    corrections: dict[str, float] = field(default_factory=dict)
-    corrections_metadata: dict[str, Any] = field(default_factory=dict)
-    sc_defect_frac_coords: tuple[float, float, float] | None = None
-    bulk_entry: ComputedEntry | None = None
-    entry_id: str | None = None
-
-    # doped attributes:
-    name: str = ""
-    calculation_metadata: dict[str, Any] = field(default_factory=dict)
-    degeneracy_factors: dict[str, float] = field(default_factory=dict)
-    conventional_structure: Structure | None = None
-    conv_cell_frac_coords: np.ndarray | None = None
-    equiv_conv_cell_frac_coords: list[np.ndarray] = field(default_factory=list)
-    _BilbaoCS_conv_cell_vector_mapping: list[int] = field(default_factory=lambda: [0, 1, 2])
-    wyckoff: str | None = None
-    charge_state_guessing_log: list[dict] | None = None
-    defect_supercell: Structure | None = None
-    defect_supercell_site: PeriodicSite | None = None  # TODO: Add `from_structures` method to
-    # doped DefectEntry?? (Yeah would prob be useful function to have for porting over stuff from other
-    # codes etc)
-    equivalent_supercell_sites: list[PeriodicSite] = field(default_factory=list)
-    bulk_supercell: Structure | None = None
-    _bulk_entry_energy: float | None = None
-    _bulk_entry_hash: int | None = None
-    _sc_entry_energy: float | None = None
-    _sc_entry_hash: int | None = None
-
-    def __post_init__(self):
+    def __init__(
+        self,
+        defect: "Defect",
+        charge_state: int,
+        sc_entry: ComputedStructureEntry,
+        corrections: dict[str, float] | None = None,
+        corrections_metadata: dict[str, Any] | None = None,
+        sc_defect_frac_coords: tuple[float, float, float] | None = None,
+        bulk_entry: ComputedEntry | None = None,
+        entry_id: str | None = None,
+        name: str | None = None,
+        calculation_metadata: dict[str, Any] | None = None,
+        degeneracy_factors: dict[str, float] | None = None,
+        conventional_structure: Structure | None = None,
+        conv_cell_frac_coords: np.ndarray | None = None,
+        equiv_conv_cell_frac_coords: list[np.ndarray] | None = None,
+        _BilbaoCS_conv_cell_vector_mapping: list[int] | None = None,
+        wyckoff: str | None = None,
+        charge_state_guessing_log: list[dict] | None = None,
+        defect_supercell: Structure | None = None,
+        defect_supercell_site: PeriodicSite | None = None,
+        equivalent_supercell_sites: list[PeriodicSite] | None = None,
+        bulk_supercell: Structure | None = None,
+        _bulk_entry_energy: float | None = None,
+        _sc_entry_energy: float | None = None,
+    ):
         """
-        Post-initialization method, using super() and self.defect.
+        Subclass of the ``pymatgen-analysis-defects``
+        :class:`~pymatgen.analysis.defects.thermo.DefectEntry` class, with
+        additional attributes used by ``doped``.
+
+        Core Attributes:
+            defect:
+                ``doped``/``pymatgen`` defect object corresponding to the
+                defect in the entry.
+            charge_state:
+                Charge state of the defect.
+            sc_entry:
+                ``pymatgen`` |ComputedStructureEntry| for the `defect`
+                supercell.
+            sc_defect_frac_coords:
+                The fractional coordinates of the defect in the supercell.
+                For substitutions and interstitials this is the `relaxed` site
+                of the substituting/interstitial atom, while for vacancies it
+                is the vacated site from the (unrelaxed) `bulk` supercell.
+            bulk_entry:
+                ``pymatgen`` |ComputedEntry| for the bulk supercell
+                reference. Required for calculating defect formation energy.
+            corrections:
+                A dictionary of energy corrections which are summed and added
+                to the defect formation energy.
+            corrections_metadata:
+                A dictionary that acts as a generic container for storing
+                information about how the corrections were calculated. Only
+                used for debugging and plotting purposes.
+
+        Parsing Attributes:
+            calculation_metadata:
+                A dictionary of calculation parameters and data, used to
+                perform charge corrections and compute formation energies.
+            degeneracy_factors:
+                A dictionary of degeneracy factors contributing to the total
+                degeneracy of the defect species (such as spin and
+                configurational degeneracy etc). This is an important factor in
+                the defect concentration equation
+                (https://doi.org/10.1039/D2FD00043A,
+                https://doi.org/10.1038/s41578-025-00879-y,
+                https://doi.org/10.1039/D3CS00432E), and so affects the output
+                of the defect concentration / Fermi level functions. Spin and
+                configurational (geometry) degeneracy factors are automatically
+                determined by ``doped`` during parsing (for details, see the
+                :func:`~doped.io.vasp.outputs.spin_degeneracy_from_vasprun`,
+                |get_orientational_degeneracy| and
+                |point_symmetry_from_defect_entry| functions), but can also be
+                edited in ``DefectEntry.degeneracy_factors``.
+                For discussion, see the :ref:`Tips:Magnetization` tips section.
+
+        Generation Attributes:
+            name:
+                The ``doped``-generated name of the defect entry. See
+                |DefectsGenerator| for the doped naming algorithm.
+            conventional_structure:
+                Conventional cell structure of the host according to the Bilbao
+                Crystallographic Server (BCS) definition, used to determine
+                defect site Wyckoff labels and multiplicities.
+            conv_cell_frac_coords:
+                Fractional coordinates of the defect in the conventional cell.
+            equiv_conv_cell_frac_coords:
+                Symmetry-equivalent defect positions in fractional coordinates
+                of the conventional cell.
+            _BilbaoCS_conv_cell_vector_mapping:
+                A vector mapping the lattice vectors of the ``spglib``-defined
+                conventional cell to that of the Bilbao Crystallographic Server
+                definition (these are equal for most space groups).
+            wyckoff:
+                Wyckoff label of the defect site.
+            charge_state_guessing_log:
+                A log of the input & computed values used to determine charge
+                state probabilities.
+            defect_supercell:
+                ``pymatgen`` |Structure| object of the defect supercell.
+            defect_supercell_site:
+                ``pymatgen`` |PeriodicSite| object of the defect in the
+                defect supercell.
+            equivalent_supercell_sites:
+                List of ``pymatgen`` |PeriodicSite| objects of
+                symmetry-equivalent defect sites in the defect supercell.
+            bulk_supercell:
+                ``pymatgen`` |Structure| object of the bulk (pristine,
+                defect-free) supercell.
         """
-        if self.sc_entry is None and not self.entry_id:
+        # core attributes:
+        self.defect = defect
+        self.charge_state = int(charge_state)
+        self.sc_entry = sc_entry
+        self.corrections = corrections if corrections is not None else {}
+        self.corrections_metadata = corrections_metadata if corrections_metadata is not None else {}
+        self.sc_defect_frac_coords = sc_defect_frac_coords
+        self.bulk_entry = bulk_entry
+        if sc_entry is None and not entry_id:
             self.entry_id = "N/A"  # otherwise crashes unnecessarily with pymatgen defects
-        super().__post_init__()
-        if not self.name:
+        else:
+            self.entry_id = entry_id or sc_entry.entry_id
+
+        # doped attributes:
+        self.calculation_metadata = calculation_metadata if calculation_metadata is not None else {}
+        self.degeneracy_factors = degeneracy_factors if degeneracy_factors is not None else {}
+        self.conventional_structure = conventional_structure
+        self.conv_cell_frac_coords = conv_cell_frac_coords
+        self.equiv_conv_cell_frac_coords = (
+            equiv_conv_cell_frac_coords if equiv_conv_cell_frac_coords is not None else []
+        )
+        self._BilbaoCS_conv_cell_vector_mapping = (
+            _BilbaoCS_conv_cell_vector_mapping
+            if _BilbaoCS_conv_cell_vector_mapping is not None
+            else [0, 1, 2]
+        )
+        self.wyckoff = wyckoff
+        self.charge_state_guessing_log = charge_state_guessing_log
+        self.defect_supercell = defect_supercell
+        self.defect_supercell_site = defect_supercell_site
+        self.equivalent_supercell_sites = (
+            equivalent_supercell_sites if equivalent_supercell_sites is not None else []
+        )
+        self.bulk_supercell = bulk_supercell
+        self._bulk_entry_energy = _bulk_entry_energy
+        self._sc_entry_energy = _sc_entry_energy
+        if name is None:
             # try get using doped functions:
             try:
                 from doped.generation import get_defect_name_from_defect
@@ -189,13 +229,13 @@ class DefectEntry(thermo.DefectEntry):
             except Exception:
                 name_wout_charge = self.defect.name
 
-            self.name: str = (
-                f"{name_wout_charge}_{'+' if self.charge_state > 0 else ''}{self.charge_state}"
-            )
+            self.name = f"{name_wout_charge}_{_signed_charge(self.charge_state)}"
+        else:
+            self.name = name
 
     def to_json(self, filename: PathLike | None = None):
         """
-        Save the ``DefectEntry`` object to a json file, which can be reloaded
+        Save the |DefectEntry| object to a json file, which can be reloaded
         with the ``DefectEntry.from_json()`` class method.
 
         Note that file extensions with ".gz" will be automatically compressed
@@ -204,63 +244,49 @@ class DefectEntry(thermo.DefectEntry):
         Args:
             filename (PathLike):
                 Filename to save json file as. If None, the filename will
-                be set as ``{DefectEntry.name}.json.gz``.
+                be set as ``{DefectEntry.name}_DefectEntry.json.gz``.
         """
         # ignore warning about oxidation states not summing to Structure charge:
         warnings.filterwarnings("ignore", message=".*unset_charge.*")
 
         if filename is None:
-            filename = f"{self.name}.json.gz"
+            filename = f"{self.name}_DefectEntry.json.gz"
 
         dumpfn(self, filename)
 
     @classmethod
     def from_json(cls, filename: str):
         """
-        Load a ``DefectEntry`` object from a json(.gz) file.
+        Load a |DefectEntry| object from a json(.gz) file.
 
         Note that ``.json.gz`` files can be loaded directly.
 
         Args:
             filename (PathLike):
-                Filename of json file to load ``DefectEntry`` from.
+                Filename of json file to load |DefectEntry| from.
 
         Returns:
-            ``DefectEntry`` object
+            |DefectEntry| object
         """
         return loadfn(filename)
-
-    def as_dict(self) -> dict:
-        """
-        Return a JSON-serializable dict representation of ``DefectEntry``.
-
-        Slightly modified from the parent function to remove any hash values,
-        as these are only relevant to the current python session.
-        """
-        defect_entry_dict = super().as_dict()
-        for key in list(defect_entry_dict.keys()):
-            if "_hash" in key:
-                del defect_entry_dict[key]
-
-        return defect_entry_dict
 
     @classmethod
     def from_dict(cls, d: dict):
         """
-        Class method to create a ``DefectEntry`` object from a dictionary.
+        Class method to create a |DefectEntry| object from a dictionary.
 
         Defined to avoid unnecessary ``vise``/``pydefect`` INFO messages.
 
         Args:
             d (dict):
-                Dictionary representation of the ``DefectEntry`` object.
+                Dictionary representation of the |DefectEntry| object.
 
         Returns:
-            ``DefectEntry`` object
+            |DefectEntry| object
         """
-        from doped import suppress_logging
-
-        with suppress_logging(), warnings.catch_warnings():  # avoid vise warning suppression:
+        # drop legacy keys from JSONs generated with older ``doped`` versions (<v4)
+        d = {k: v for k, v in d.items() if k not in ("_bulk_entry_hash", "_sc_entry_hash")}
+        with vise_handling():  # avoid vise issues (warning suppression, logging, Windows bug)
             return super().from_dict(d)
 
     def _check_correction_error_and_return_output(
@@ -304,24 +330,35 @@ class DefectEntry(thermo.DefectEntry):
     def get_freysoldt_correction(
         self,
         dielectric: float | np.ndarray | list | None = None,
-        defect_locpot: PathLike | Locpot | dict | None = None,
-        bulk_locpot: PathLike | Locpot | dict | None = None,
+        defect_planar_averaged_potentials: PathLike | Locpot | dict | None = None,
+        bulk_planar_averaged_potentials: PathLike | Locpot | dict | None = None,
         plot: bool = False,
         filename: PathLike | None = None,
         axis=None,
         return_correction_error: bool = False,
         error_tolerance: float = 0.05,
         style_file: PathLike | None = None,
+        ax: "mpl.axes.Axes | list[mpl.axes.Axes] | np.ndarray | None" = None,
         **kwargs,
     ) -> utils.CorrectionResult:
         """
-        Compute the `isotropic` Freysoldt (FNV) correction for the
-        defect_entry.
+        Compute the Freysoldt (FNV) correction for the ``DefectEntry``.
+
+        Note that the Kumagai-Oba (eFNV) correction
+        (``get_kumagai_correction()``) is generally recommended over FNV, being
+        more robust and efficient (and is used by default when parsing, if
+        ``OUTCAR`` files are available).
 
         The correction is added to the ``defect_entry.corrections`` dictionary
         (to be used in following formation energy calculations). If this
         correction is used, please cite Freysoldt's original paper;
         10.1103/PhysRevLett.102.016402.
+
+        Anisotropic dielectric screening is treated as in ``sxdefectalign``,
+        using the full dielectric tensor for the periodic (lattice) energy of
+        the model charge and its planar-averaged long-range potential, and the
+        spherical average of the dielectric tensor for the isolated energy and
+        the G = 0 (alignment) term.
 
         The charge correction error is estimated by computing the average
         standard deviation of the planar-averaged potential difference in the
@@ -329,8 +366,15 @@ class DefectEntry(thermo.DefectEntry):
         to be a lower bound estimate of the true charge correction error.
 
         The defect coordinates are taken as the relaxed defect site by default
-        (``DefectEntry.defect_supercell_site``) -- which is the bulk site for vacancies,
-        but this can be overridden with the ``defect_frac_coords`` keyword argument.
+        (``DefectEntry.defect_supercell_site``) -- which is the bulk site for
+        vacancies, but this can be overridden with the ``defect_frac_coords``
+        keyword argument.
+
+        As a general rule of thumb, the charge correction terms should follow
+        relatively consistent trends in terms of magnitudes. A large outlier
+        (easily scanned with |get_formation_energies|) often indicates
+        something unusual/unexpected. See the FNV/eFNV and other finite-size
+        charge correction papers for further details.
 
         Args:
             dielectric (float or int or 3x1 matrix or 3x3 matrix):
@@ -339,24 +383,25 @@ class DefectEntry(thermo.DefectEntry):
                 (likely but not necessarily the same as the raw output of a
                 VASP dielectric calculation, if an oddly-defined primitive cell
                 is used). If ``None``, then the dielectric constant is taken
-                from the ``DefectEntry`` ``calculation_metadata`` if available.
-                See https://doped.readthedocs.io/en/latest/GGA_workflow_tutorial.html#dielectric-constant
-                for information on calculating and converging the dielectric
-                constant.
-            defect_locpot:
-                Path to the output VASP ``LOCPOT`` file from the defect
-                supercell calculation, or the corresponding ``pymatgen``
-                ``Locpot`` object, or a dictionary of the planar-averaged
-                potential in the form:
-                ``{i: Locpot.get_average_along_axis(i) for i in [0,1,2]}``.
-                If ``None``, will try to use ``defect_locpot`` from the
-                ``defect_entry`` ``calculation_metadata`` if available.
-            bulk_locpot:
-                Path to the output VASP ``LOCPOT`` file from the bulk supercell
-                calculation, or the corresponding ``pymatgen`` ``Locpot``
-                object, or a dictionary of the planar-averaged potential as:
-                ``{i: Locpot.get_average_along_axis(i) for i in [0,1,2]}``.
-                If ``None``, will try to use ``bulk_locpot`` from the
+                from the |DefectEntry| ``calculation_metadata`` if available.
+                See the |Dielectric Constant| tutorial section for information
+                on calculating and converging the dielectric constant.
+            defect_planar_averaged_potentials:
+                The planar-averaged electrostatic potential from the defect
+                supercell calculation, as a dictionary in the form:
+                ``{i: 1D array of potential along axis i, for i in [0,1,2]}``
+                (i.e. ``{i: Locpot.get_average_along_axis(i)}`` with VASP), a
+                :class:`~doped.io.outputs.CalculationOutputs` object with
+                ``planar_averaged_potentials``, a path to the output VASP
+                ``LOCPOT`` file, or the corresponding ``pymatgen`` ``Locpot``
+                object. If ``None``, will try to use
+                ``defect_planar_averaged_potentials`` from the ``defect_entry``
+                ``calculation_metadata`` if available.
+            bulk_planar_averaged_potentials:
+                The planar-averaged electrostatic potential from the bulk
+                supercell calculation, in any of the formats accepted for
+                ``defect_planar_averaged_potentials`` above. If ``None``,
+                will try to use ``bulk_planar_averaged_potentials`` from the
                 ``defect_entry`` ``calculation_metadata`` if available.
             plot (bool):
                 Whether to plot the FNV electrostatic potential plots (for
@@ -383,11 +428,19 @@ class DefectEntry(thermo.DefectEntry):
                 Path to a ``.mplstyle`` file to use for the plot. If ``None``
                 (default), uses the default doped style
                 (from ``doped/utils/doped.mplstyle``).
+            ax (plt.Axes, list[plt.Axes]):
+                ``matplotlib`` ``Axes`` to plot onto (e.g. for multi-panel
+                figures), rather than creating a new figure, in which case the
+                parent ``Figure`` of the ``Axes`` is returned. If ``axis`` is
+                ``None`` (all three axes plotted), a list/array of three
+                ``Axes`` (for the a, b and c axes, in order) should be given
+                (note that the shared y-axis of the default three-panel figure
+                is not applied to user-provided ``Axes``), otherwise a single
+                ``Axes``. Default: None.
             **kwargs:
-                Additional kwargs to pass to
-                ``pymatgen.analysis.defects.corrections.freysoldt.get_freysoldt_correction``
-                (e.g. ``energy_cutoff``, ``mad_tol``, ``q_model``, ``step``,
-                ``defect_frac_coords``).
+                Additional kwargs to pass to the ``pymatgen-analysis-defects``
+                ``get_freysoldt_correction`` function (e.g. ``energy_cutoff``,
+                ``mad_tol``, ``q_model``, ``defect_frac_coords``).
 
         Returns:
             ``utils.CorrectionResults`` (summary of the corrections applied and
@@ -408,12 +461,13 @@ class DefectEntry(thermo.DefectEntry):
         fnv_correction_output = get_freysoldt_correction(
             defect_entry=self,
             dielectric=dielectric,
-            defect_locpot=defect_locpot,
-            bulk_locpot=bulk_locpot,
+            defect_planar_averaged_potentials=defect_planar_averaged_potentials,
+            bulk_planar_averaged_potentials=bulk_planar_averaged_potentials,
             plot=plot,
             filename=filename,
             axis=axis,
             style_file=style_file,
+            ax=ax,
             **kwargs,
         )
         correction = fnv_correction_output if not plot and filename is None else fnv_correction_output[0]
@@ -445,8 +499,8 @@ class DefectEntry(thermo.DefectEntry):
         dielectric: float | np.ndarray | list | None = None,
         defect_region_radius: float | None = None,
         excluded_indices: list[int] | None = None,
-        defect_outcar: PathLike | Outcar | None = None,
-        bulk_outcar: PathLike | Outcar | None = None,
+        defect_site_potentials: PathLike | Outcar | None = None,
+        bulk_site_potentials: PathLike | Outcar | None = None,
         plot: bool = False,
         filename: PathLike | None = None,
         return_correction_error: bool = False,
@@ -457,7 +511,9 @@ class DefectEntry(thermo.DefectEntry):
         """
         Compute the Kumagai (eFNV) finite-size charge correction for the
         defect_entry. Compatible with both isotropic/cubic and anisotropic
-        systems.
+        systems. This is the recommended charge correction scheme in ``doped``
+        (used by default when parsing, if ``OUTCAR`` files are available),
+        being more robust and efficient than the Freysoldt (FNV) scheme.
 
         The correction is added to the ``defect_entry.corrections`` dictionary
         (to be used in following formation energy calculations).
@@ -486,8 +542,15 @@ class DefectEntry(thermo.DefectEntry):
         Materials 5, 123803 (2021) -- 10.1103/PhysRevMaterials.5.123803
 
         The defect coordinates are taken as the relaxed defect site by default
-        (``DefectEntry.defect_supercell_site``) -- which is the bulk site for vacancies,
-        but this can be overridden with the ``defect_coords`` keyword argument.
+        (``DefectEntry.defect_supercell_site``) -- which is the bulk site for
+        vacancies, but this can be overridden with the ``defect_coords``
+        keyword argument.
+
+        As a general rule of thumb, the charge correction terms should follow
+        relatively consistent trends in terms of magnitudes. A large outlier
+        (easily scanned with |get_formation_energies|) often indicates
+        something unusual/unexpected. See the FNV/eFNV and other finite-size
+        charge correction papers for further details.
 
         Args:
             dielectric (float or int or 3x1 matrix or 3x3 matrix):
@@ -496,30 +559,35 @@ class DefectEntry(thermo.DefectEntry):
                 (likely but not necessarily the same as the raw output of a
                 VASP dielectric calculation, if an oddly-defined primitive cell
                 is used). If ``None``, then the dielectric constant is taken
-                from the ``DefectEntry`` ``calculation_metadata`` if available.
-                See https://doped.readthedocs.io/en/latest/GGA_workflow_tutorial.html#dielectric-constant
-                for information on calculating and converging the dielectric
-                constant.
+                from the |DefectEntry| ``calculation_metadata`` if available.
+                See the |Dielectric Constant| tutorial section for information
+                on calculating and converging the dielectric constant.
             defect_region_radius (float):
                 Radius of the defect region (in Å). Sites outside the defect
                 region are used for sampling the electrostatic potential far
-                from the defect (to obtain the potential alignment).
-                If None (default), uses the Wigner-Seitz radius of the
-                supercell.
+                from the defect (to obtain the potential alignment). If
+                ``None`` (default), uses half the largest distance between
+                parallel cell faces (as in ``pydefect``). The radius is reduced
+                as necessary (with a warning) to ensure at least 3 sites in the
+                sampling region.
             excluded_indices (list):
                 List of site indices (in the defect supercell) to exclude from
                 the site potential sampling in the correction calculation/plot.
                 If None (default), no sites are excluded.
-            defect_outcar (PathLike or Outcar):
-                Path to the output VASP OUTCAR file from the defect supercell
-                calculation, or the corresponding ``pymatgen`` Outcar object.
-                If ``None``, will use ``defect_supercell_site_potentials``
-                from the ``defect_entry`` ``calculation_metadata`` if available.
-            bulk_outcar (PathLike or Outcar):
-                Path to the output VASP OUTCAR file from the bulk supercell
-                calculation, or the corresponding ``pymatgen`` Outcar object.
-                If None, will try use ``bulk_supercell_site_potentials`` from
+            defect_site_potentials (PathLike, |Outcar| or CalculationOutputs):
+                The atomic-site electrostatic potentials from the defect
+                supercell calculation, as a
+                :class:`~doped.io.outputs.CalculationOutputs` object with
+                ``site_potentials``, a path to the output ``VASP`` ``OUTCAR``
+                file, or the corresponding ``pymatgen`` |Outcar| object. If
+                ``None``, will try to use the ``defect_site_potentials`` from
                 the ``defect_entry`` ``calculation_metadata`` if available.
+            bulk_site_potentials (PathLike, |Outcar| or CalculationOutputs):
+                The atomic-site electrostatic potentials from the bulk
+                supercell calculation, in any of the formats accepted for
+                ``defect_site_potentials`` above. If ``None``, will try to
+                use the ``bulk_site_potentials`` from the ``defect_entry``
+                ``calculation_metadata`` if available.
             plot (bool):
                 Whether to plot the Kumagai site potential plots (for
                 manually checking the behaviour of the charge correction here).
@@ -542,8 +610,9 @@ class DefectEntry(thermo.DefectEntry):
                 (from ``doped/utils/doped.mplstyle``).
             **kwargs:
                 Additional kwargs to pass to
-                ``pydefect.corrections.efnv_correction.ExtendedFnvCorrection``
-                (e.g. ``charge``, ``defect_region_radius``, ``defect_coords``).
+                :func:`~doped.corrections.get_kumagai_correction` (e.g.
+                ``point_charges`` to model the defect charge as multiple point
+                charges, such as for defect complexes, or ``defect_coords``).
 
         Returns:
             ``utils.CorrectionResults`` (summary of the corrections applied and
@@ -566,8 +635,8 @@ class DefectEntry(thermo.DefectEntry):
             dielectric=dielectric,
             defect_region_radius=defect_region_radius,
             excluded_indices=excluded_indices,
-            defect_outcar=defect_outcar,
-            bulk_outcar=bulk_outcar,
+            defect_site_potentials=defect_site_potentials,
+            bulk_site_potentials=bulk_site_potentials,
             plot=plot,
             filename=filename,
             style_file=style_file,
@@ -597,10 +666,10 @@ class DefectEntry(thermo.DefectEntry):
 
     def _load_and_parse_eigenvalue_data(
         self,
-        bulk_vr: PathLike | Vasprun | None = None,
-        bulk_procar: PathLike | Procar | None = None,
-        defect_vr: PathLike | Vasprun | None = None,
-        defect_procar: PathLike | Procar | None = None,
+        defect_outputs: PathLike | Vasprun | CalculationOutputs | None = None,
+        defect_projections: PathLike | Procar | None = None,
+        bulk_outputs: PathLike | Vasprun | CalculationOutputs | None = None,
+        bulk_projections: PathLike | Procar | None = None,
         force_reparse: bool = False,
         clear_attributes: bool = True,
     ):
@@ -608,142 +677,98 @@ class DefectEntry(thermo.DefectEntry):
         Load and parse the eigenvalue data for the defect entry, if not already
         present in the ``calculation_metadata``.
 
-        Note that this function sets the ``eigenvalues``,
-        ``projected_eigenvalues`` and ``projected_magnetization`` attributes
-        to ``None`` to reduce memory demand (as these properties are not
-        required in later stages of ``doped`` analysis workflows), if
+        Note that this function sets the ``eigenvalues`` and
+        ``projected_eigenvalues`` attributes to ``None`` to reduce memory
+        demand (not required in later stages of eigenvalue analyses), if
         ``clear_attributes`` is ``True`` (default).
 
         Args:
-            bulk_vr (PathLike, Vasprun):
-                Either a path to the ``VASP`` ``vasprun.xml(.gz)`` output file
-                or a ``pymatgen`` ``Vasprun`` object, for the reference bulk
-                supercell calculation. If ``None`` (default), tries to load
-                the ``Vasprun`` object from
-                ``calculation_metadata["run_metadata"]["bulk_vasprun_dict"]``,
-                or, failing that, from a ``vasprun.xml(.gz)`` file at
-                ``self.calculation_metadata["bulk_path"]``.
-            bulk_procar (PathLike, Procar):
+            defect_outputs (PathLike, |Vasprun| or CalculationOutputs):
+                Either a path to the ``VASP`` ``vasprun.xml(.gz)`` output file,
+                a ``pymatgen`` |Vasprun| object, or a (calculator-agnostic)
+                :class:`~doped.io.outputs.CalculationOutputs` object (with
+                orbital projections), for the defect supercell calculation. If
+                ``None`` (default), tries to load from a ``vasprun.xml(.gz)``
+                file at ``self.calculation_metadata["defect_path"]``.
+            defect_projections (PathLike, |Procar|):
                 Not required if projected eigenvalue data available from
-                ``bulk_vr`` (i.e. ``vasprun.xml(.gz)`` file from
+                ``defect_outputs`` (i.e. ``vasprun.xml(.gz)`` file from
                 ``LORBIT > 10`` calculation).
                 Either a path to the ``VASP`` ``PROCAR(.gz)`` output file (with
-                ``LORBIT > 10`` in the ``INCAR``) or a ``pymatgen`` ``Procar``
-                object, for the reference bulk supercell calculation. If
-                ``None`` (default), tries to load from a ``PROCAR(.gz)`` file
-                at ``self.calculation_metadata["bulk_path"]``.
-            defect_vr (PathLike, Vasprun):
-                Either a path to the ``VASP`` ``vasprun.xml(.gz)`` output file
-                or a ``pymatgen`` ``Vasprun`` object, for the defect supercell
-                calculation. If ``None`` (default), tries to load the
-                ``Vasprun`` object from
-                ``self.calculation_metadata["run_metadata"]["defect_vasprun_dict"]``,
-                or, failing that, from a ``vasprun.xml(.gz)`` file at
-                ``self.calculation_metadata["defect_path"]``.
-            defect_procar (PathLike, Procar):
-                Not required if projected eigenvalue data available from
-                ``defect_vr`` (i.e. ``vasprun.xml(.gz)`` file from
-                ``LORBIT > 10`` calculation).
-                Either a path to the ``VASP`` ``PROCAR(.gz)`` output file (with
-                ``LORBIT > 10`` in the ``INCAR``) or a ``pymatgen`` ``Procar``
+                ``LORBIT > 10`` in the ``INCAR``) or a ``pymatgen`` |Procar|
                 object, for the defect supercell calculation. If ``None``
                 (default), tries to load from a ``PROCAR(.gz)`` file at
                 ``self.calculation_metadata["defect_path"]``.
+            bulk_outputs (PathLike, |Vasprun| or CalculationOutputs):
+                Either a path to the ``VASP`` ``vasprun.xml(.gz)`` output file,
+                a ``pymatgen`` |Vasprun| object, or a (calculator-agnostic)
+                :class:`~doped.io.outputs.CalculationOutputs` object (with
+                orbital projections), for the reference bulk supercell
+                calculation. If ``None`` (default), tries to load from a
+                ``vasprun.xml(.gz)`` file at
+                ``self.calculation_metadata["bulk_path"]``.
+            bulk_projections (PathLike, |Procar|):
+                Not required if projected eigenvalue data available from
+                ``bulk_outputs`` (i.e. ``vasprun.xml(.gz)`` file from
+                ``LORBIT > 10`` calculation).
+                Either a path to the ``VASP`` ``PROCAR(.gz)`` output file (with
+                ``LORBIT > 10`` in the ``INCAR``) or a ``pymatgen`` |Procar|
+                object, for the reference bulk supercell calculation. If
+                ``None`` (default), tries to load from a ``PROCAR(.gz)`` file
+                at ``self.calculation_metadata["bulk_path"]``.
             force_reparse (bool):
                 Whether to force re-parsing of the eigenvalue data, even if
                 already present in the ``calculation_metadata``.
             clear_attributes (bool):
-                If ``True`` (default), sets the ``eigenvalues``,
-                ``projected_eigenvalues`` and ``projected_magnetization``
-                attributes to ``None`` to reduce memory demand (as these
-                properties are not required in later stages of ``doped``
-                analysis workflows).
+                If ``True`` (default), sets the ``eigenvalues`` and
+                ``projected_eigenvalues`` attributes to ``None`` to reduce
+                memory demand (not required in later stages of eigenvalue
+                analyses).
         """
         if self.calculation_metadata.get("eigenvalue_data") is not None and not force_reparse:
             return
 
-        from doped.utils.eigenvalues import _parse_procar, get_band_edge_info
-        from doped.utils.parsing import (
-            _get_output_files_and_check_if_multiple,
-            _multiple_files_warning,
-            get_procar,
-            get_vasprun,
-            spin_degeneracy_from_vasprun,
-        )
+        from doped.io import get_backend
+        from doped.utils.eigenvalues import get_band_edge_info
 
-        parsed_vr_procar_dict = {}
-        for vr, procar, label in [(bulk_vr, bulk_procar, "bulk"), (defect_vr, defect_procar, "defect")]:
+        backend = get_backend(self.calculation_metadata.get("calculator", "vasp"))
+        outputs_dict: dict[str, CalculationOutputs] = {}
+        for supplied_outputs, projections, label in [
+            (bulk_outputs, bulk_projections, "bulk"),
+            (defect_outputs, defect_projections, "defect"),
+        ]:
             path = self.calculation_metadata.get(f"{label}_path")
-            if vr is not None and not isinstance(vr, Vasprun):  # just try loading from vasprun first
-                with contextlib.suppress(Exception):
-                    vr = get_vasprun(vr, parse_projected_eigen=True)  # noqa: PLW2901
+            if (
+                isinstance(supplied_outputs, CalculationOutputs)
+                and supplied_outputs.projected_eigenvalues is not None
+            ):
+                outputs = supplied_outputs
+            elif (load_eigenvalue_outputs := getattr(backend, "load_eigenvalue_outputs", None)) is not (
+                None
+            ):
+                outputs = load_eigenvalue_outputs(
+                    path=path,
+                    outputs=(
+                        None if isinstance(supplied_outputs, CalculationOutputs) else supplied_outputs
+                    ),
+                    projections=projections,
+                    label=label,
+                    run_metadata=self.calculation_metadata.get("run_metadata") or {},
+                )
+            else:  # generic backend fallback; re-parse the calculation outputs with projections:
+                outputs = backend.get_calculation_outputs(path, parse_projected_eigen=True, label=label)
 
-            if vr is None or (isinstance(vr, Vasprun) and vr.projected_eigenvalues is None):
-                (  # try load from path:
-                    vr_path,
-                    multiple,
-                ) = _get_output_files_and_check_if_multiple("vasprun.xml", path)
-                if multiple:
-                    _multiple_files_warning(
-                        "vasprun.xml",
-                        path,
-                        vr_path,
-                        dir_type=label,
-                    )
-                with contextlib.suppress(Exception):
-                    vr = get_vasprun(vr_path, parse_projected_eigen=True)  # noqa: PLW2901
-
-            if vr is None and procar is not None:  # then try take from vasprun dict:
-                with contextlib.suppress(Exception):
-                    vr = Vasprun.from_dict(  # noqa: PLW2901
-                        self.calculation_metadata["run_metadata"][f"{label}_vasprun_dict"]
-                    )
-
-            if not isinstance(vr, Vasprun):
+            if outputs is None or outputs.projected_eigenvalues is None:
                 raise FileNotFoundError(
-                    f"No {label} 'vasprun.xml(.gz)' file found (and successfully parsed) in path: "
+                    f"No {label} calculation outputs with projected orbitals could be parsed from path: "
                     f"{path}. Required for eigenvalue analysis!"
                 )
-
-            # try load procar data, to see if projected eigenvalues are available:
-            if procar is not None and vr.projected_eigenvalues is None:
-                procar = _parse_procar(procar)  # noqa: PLW2901
-
-            if procar is None and path is not None and vr.projected_eigenvalues is None:
-                # no procar, try parse from directory:
-                try:
-                    procar_path, multiple = _get_output_files_and_check_if_multiple("PROCAR", path)
-                    if multiple:
-                        _multiple_files_warning(
-                            "PROCAR",
-                            path,
-                            procar_path,
-                            dir_type=label,
-                        )
-                    procar = get_procar(procar_path)  # noqa: PLW2901
-
-                except (FileNotFoundError, IsADirectoryError):
-                    procar = None  # noqa: PLW2901
-
-            if procar is None and (vr is None or vr.projected_eigenvalues is None):
-                raise FileNotFoundError(
-                    f"No {label} 'PROCAR' or 'vasprun.xml(.gz)' file found (and successfully parsed) with "
-                    f"projected orbitals in path: {path}. Required for eigenvalue analysis!"
-                )
-
-            parsed_vr_procar_dict[label] = (vr, procar)
-
-        bulk_vr, bulk_procar = parsed_vr_procar_dict["bulk"]
-        defect_vr, defect_procar = parsed_vr_procar_dict["defect"]
-
-        from doped.utils.efficiency import cache_species
+            outputs_dict[label] = outputs
 
         with cache_species(Structure):
             band_orb, vbm_info, cbm_info = get_band_edge_info(
-                bulk_vr=bulk_vr,
-                defect_vr=defect_vr,
-                bulk_procar=bulk_procar,  # if None, Vasprun.projected_eigenvalues used
-                defect_procar=defect_procar,  # if None, Vasprun.projected_eigenvalues used
+                bulk_outputs=outputs_dict["bulk"],
+                defect_outputs=outputs_dict["defect"],
                 defect_supercell_site=self.defect_supercell_site,
             )
 
@@ -752,36 +777,32 @@ class DefectEntry(thermo.DefectEntry):
             "vbm_info": vbm_info,
             "cbm_info": cbm_info,
         }
+        self.__dict__.pop("is_shallow", None)  # invalidate cached ``is_shallow`` (now (re)computable)
 
-        if clear_attributes:
-            # first check if spin degeneracy has been parsed (needs projected magnetization for SOC/NCL
-            # calculations), and try parse if not:
-            if "spin degeneracy" not in self.degeneracy_factors:
+        if clear_attributes:  # check if spin degeneracy has been parsed (needs projected magnetization...
+            if "spin degeneracy" not in self.degeneracy_factors:  # ...for NCL calculations); parse if not:
                 with contextlib.suppress(Exception):
-                    self.degeneracy_factors["spin degeneracy"] = spin_degeneracy_from_vasprun(
-                        defect_vr, charge_state=self.charge_state
-                    ) / spin_degeneracy_from_vasprun(bulk_vr, charge_state=0)
+                    self.degeneracy_factors["spin degeneracy"] = outputs_dict["defect"].spin_degeneracy(
+                        charge_state=self.charge_state
+                    ) / outputs_dict["bulk"].spin_degeneracy(charge_state=0)
 
-            # delete projected_eigenvalues attribute from defect_vr if present to expedite garbage
-            # collection and thus reduce memory:
-            defect_vr.projected_eigenvalues = None  # but keep for bulk_vr as this is likely being re-used
-            defect_vr.projected_magnetization = (
-                None  # but keep for bulk_vr as this is likely being re-used
-            )
-            defect_vr.eigenvalues = None  # but keep for bulk_vr as this is likely being re-used
+            # delete (large) eigenvalue data arrays from the defect outputs (and raw objects) to reduce
+            # memory demand (but keep for bulk, as these are likely being reused):
+            outputs_dict["defect"].clear_eigenvalue_data()
 
     def get_eigenvalue_analysis(
         self,
         plot: bool = True,
         filename: PathLike | None = None,
-        bulk_vr: PathLike | Vasprun | None = None,
-        bulk_procar: PathLike | Procar | None = None,
-        defect_vr: PathLike | Vasprun | None = None,
-        defect_procar: PathLike | Procar | None = None,
+        defect_outputs: PathLike | Vasprun | CalculationOutputs | None = None,
+        defect_projections: PathLike | Procar | None = None,
+        bulk_outputs: PathLike | Vasprun | CalculationOutputs | None = None,
+        bulk_projections: PathLike | Procar | None = None,
         force_reparse: bool = False,
         clear_attributes: bool = True,
+        _parameter_order_warn: bool = True,
         **kwargs,
-    ) -> Union["BandEdgeStates", tuple["BandEdgeStates", "Figure"]]:
+    ) -> "BandEdgeStates | tuple[BandEdgeStates, Figure]":
         r"""
         Returns information about the band edge and in-gap electronic states
         and their orbital character / localisation degree for the defect entry,
@@ -789,14 +810,13 @@ class DefectEntry(thermo.DefectEntry):
         their occupation (if ``plot=True``).
 
         Can be used to determine if a defect is adopting a perturbed host state
-        (PHS / shallow state), see
-        https://doped.readthedocs.io/en/latest/Tips.html#perturbed-host-states-shallow-defects.
+        (PHS / shallow state), see the |Shallow Defects| tips section.
 
-        If eigenvalue data has not already been parsed for ``DefectEntry``
-        (default in ``doped`` is to parse this data with ``DefectsParser``/
+        If eigenvalue data has not already been parsed for |DefectEntry|
+        (default in ``doped`` is to parse this data with |DefectsParser|/
         ``DefectParser``, as controlled by the ``parse_projected_eigen`` flag),
         then this function will attempt to load the eigenvalue data from either
-        the input ``Vasprun``/``PROCAR`` objects or files, or from the
+        the input |Vasprun|/|Procar| objects or files, or from the
         ``bulk/defect_path``\s in ``defect_entry.calculation_metadata``.
         If so, will initially try to load orbital projections from
         ``vasprun.xml(.gz)`` files (more accurate), or failing that from
@@ -805,10 +825,9 @@ class DefectEntry(thermo.DefectEntry):
         This function uses code from ``pydefect``, so please cite the
         ``pydefect`` paper: 10.1103/PhysRevMaterials.5.123803
 
-        Note that this function sets the ``eigenvalues``,
-        ``projected_eigenvalues`` and ``projected_magnetization`` attributes
-        to ``None`` to reduce memory demand (as these properties are not
-        required in later stages of ``doped`` analysis workflows), if
+        Note that this function sets the ``eigenvalues`` and
+        ``projected_eigenvalues`` attributes to ``None`` to reduce memory
+        demand (not required in later stages of eigenvalue analyses), if
         ``clear_attributes`` is ``True`` (default).
 
         Args:
@@ -818,59 +837,51 @@ class DefectEntry(thermo.DefectEntry):
             filename (PathLike):
                 Filename to save the eigenvalue plot to (if ``plot = True``).
                 If ``None`` (default), plots are not saved.
-            bulk_vr (PathLike, Vasprun):
+            defect_outputs (PathLike, |Vasprun| or CalculationOutputs):
                 Not required if eigenvalue data has already been parsed for
-                ``DefectEntry`` (default behaviour when parsing, with data in
+                |DefectEntry| (default behaviour when parsing, with data in
                 ``defect_entry.calculation_metadata["eigenvalue_data"]``).
-                Either a path to the ``VASP`` ``vasprun.xml(.gz)`` output file
-                or a ``pymatgen`` ``Vasprun`` object, for the reference bulk
-                supercell calculation. If ``None`` (default), tries to load
-                the ``Vasprun`` object from
-                ``calculation_metadata["run_metadata"]["bulk_vasprun_dict"]``,
-                or, failing that, from a ``vasprun.xml(.gz)`` file at
-                ``self.calculation_metadata["bulk_path"]``.
-            bulk_procar (PathLike, Procar):
+                Either a path to the ``VASP`` ``vasprun.xml(.gz)`` output file,
+                a ``pymatgen`` |Vasprun| object or a
+                :class:`~doped.io.outputs.CalculationOutputs` object, for the
+                defect supercell calculation. If ``None`` (default), tries to
+                load from a ``vasprun.xml(.gz)`` file at
+                ``self.calculation_metadata["defect_path"]``.
+            defect_projections (PathLike, |Procar|):
                 Not required if eigenvalue data has already been parsed for
-                ``DefectEntry`` (default behaviour when parsing, with data in
+                |DefectEntry| (default behaviour when parsing, with data in
                 ``defect_entry.calculation_metadata["eigenvalue_data"]``),
-                and/or if ``bulk_vr`` was parsed with
+                and/or if ``defect_outputs`` was parsed with
+                ``parse_projected_eigen = True``.
+            bulk_outputs (PathLike, |Vasprun| or CalculationOutputs):
+                Not required if eigenvalue data has already been parsed for
+                |DefectEntry| (default behaviour when parsing, with data in
+                ``defect_entry.calculation_metadata["eigenvalue_data"]``).
+                Either a path to the ``VASP`` ``vasprun.xml(.gz)`` output file,
+                a ``pymatgen`` |Vasprun| object or a
+                :class:`~doped.io.outputs.CalculationOutputs` object, for the
+                reference bulk supercell calculation. If ``None`` (default),
+                tries to load from a ``vasprun.xml(.gz)`` file at
+                ``self.calculation_metadata["bulk_path"]``.
+            bulk_projections (PathLike, |Procar|):
+                Not required if eigenvalue data has already been parsed for
+                |DefectEntry| (default behaviour when parsing, with data in
+                ``defect_entry.calculation_metadata["eigenvalue_data"]``),
+                and/or if ``bulk_outputs`` was parsed with
                 ``parse_projected_eigen = True``.
                 Either a path to the ``VASP`` ``PROCAR(.gz)`` output file (with
-                ``LORBIT > 10`` in the ``INCAR``) or a ``pymatgen`` ``Procar``
+                ``LORBIT > 10`` in the ``INCAR``) or a ``pymatgen`` |Procar|
                 object, for the reference bulk supercell calculation. If
                 ``None`` (default), tries to load from a ``PROCAR(.gz)`` file
                 at ``self.calculation_metadata["bulk_path"]``.
-            defect_vr (PathLike, Vasprun):
-                Not required if eigenvalue data has already been parsed for
-                ``DefectEntry`` (default behaviour when parsing, with data in
-                ``defect_entry.calculation_metadata["eigenvalue_data"]``).
-                Either a path to the ``VASP`` ``vasprun.xml(.gz)`` output file
-                or a ``pymatgen`` ``Vasprun`` object, for the defect supercell
-                calculation. If ``None`` (default), tries to load the
-                ``Vasprun`` object from
-                ``self.calculation_metadata["run_metadata"]["defect_vasprun_dict"]``,
-                or, failing that, from a ``vasprun.xml(.gz)`` file at
-                ``self.calculation_metadata["defect_path"]``.
-            defect_procar (PathLike, Procar):
-                Not required if eigenvalue data has already been parsed for
-                ``DefectEntry`` (default behaviour when parsing, with data in
-                ``defect_entry.calculation_metadata["eigenvalue_data"]``),
-                and/or if ``defect_vr`` was parsed with
-                ``parse_projected_eigen = True``.
-                Either a path to the ``VASP`` ``PROCAR(.gz)`` output file (with
-                ``LORBIT > 10`` in the ``INCAR``) or a ``pymatgen`` ``Procar``
-                object, for the defect supercell calculation. If ``None``
-                (default), tries to load from a ``PROCAR(.gz)`` file at
-                ``self.calculation_metadata["defect_path"]``.
             force_reparse (bool):
                 Whether to force re-parsing of the eigenvalue data, even if
                 already present in the ``calculation_metadata``.
             clear_attributes (bool):
-                If ``True`` (default), sets the ``eigenvalues``,
-                ``projected_eigenvalues`` and ``projected_magnetization``
-                attributes to ``None`` to reduce memory demand (as these
-                properties are not required in later stages of ``doped``
-                analysis workflows).
+                If ``True`` (default), sets the ``eigenvalues`` and
+                ``projected_eigenvalues`` attributes to ``None`` to reduce
+                memory demand (not required in later stages of eigenvalue
+                analyses).
             **kwargs:
                 Additional kwargs to pass to
                 ``doped.utils.eigenvalues.get_eigenvalue_analysis``,
@@ -885,10 +896,10 @@ class DefectEntry(thermo.DefectEntry):
         from doped.utils.eigenvalues import get_eigenvalue_analysis
 
         self._load_and_parse_eigenvalue_data(
-            bulk_vr=bulk_vr,
-            bulk_procar=bulk_procar,
-            defect_vr=defect_vr,
-            defect_procar=defect_procar,
+            bulk_outputs=bulk_outputs,
+            bulk_projections=bulk_projections,
+            defect_outputs=defect_outputs,
+            defect_projections=defect_projections,
             force_reparse=force_reparse,
             clear_attributes=clear_attributes,
         )
@@ -902,20 +913,26 @@ class DefectEntry(thermo.DefectEntry):
 
         return get_eigenvalue_analysis(self, plot=plot, filename=filename, **kwargs)
 
-    def _get_chempot_term(self, chemical_potentials=None) -> float:
-        chemical_potentials = chemical_potentials or {}
-        element_changes = {elt.symbol: change for elt, change in self.defect.element_changes.items()}
-        missing_elts = [elt for elt in element_changes if elt not in chemical_potentials]
-        if missing_elts:
+    def _get_chempot_term(
+        self, chemical_potentials: dict | None = None, missing_elts_warning: bool = True
+    ) -> float:
+        chempot_dict: dict = chemical_potentials or {}
+        element_changes: dict[str, int] = collections.defaultdict(int)
+        for elt, change in self.defect.element_changes.items():
+            # named isotopes (e.g. D, symbol "H") take their parent element's chempot if not specified:
+            use_symbol = elt.name not in chempot_dict and elt.symbol in chempot_dict
+            element_changes[elt.symbol if use_symbol else elt.name] += change  # D_H: {"H": 0} w/μ_D = μ_H
+        missing_elts = [elt for elt in element_changes if elt not in chempot_dict]
+        if missing_elts and missing_elts_warning:
             warnings.warn(
                 f"Chemical potentials not present for elements: {missing_elts}. Assuming zero chemical "
-                "potentials for these elements! (Absolute formation energies will likely be very "
-                "inaccurate)"
+                f"potentials for these elements! (Absolute formation energies will likely be very "
+                f"inaccurate)"
             )
 
         return sum(
             chem_pot * -element_changes[el]
-            for el, chem_pot in chemical_potentials.items()
+            for el, chem_pot in chempot_dict.items()
             if el in element_changes
         )
 
@@ -953,6 +970,8 @@ class DefectEntry(thermo.DefectEntry):
         Checks that there is no double counting of finite-size charge
         corrections, in the defect_entry.corrections dict.
         """
+        if len(self.corrections) < 2:
+            return  # break early for efficiency; if <2 corrections, no chance of double counting
         matching_finite_size_correction_keys = {
             key
             for key in self.corrections
@@ -973,10 +992,11 @@ class DefectEntry(thermo.DefectEntry):
         el_refs: dict | None = None,
         vbm: float | None = None,
         fermi_level: float = 0,
+        missing_elts_warning: bool = True,
     ) -> float:
         r"""
-        Compute the formation energy for the ``DefectEntry`` at a given
-        chemical potential limit and fermi_level.
+        Compute the formation energy for the |DefectEntry| at a given chemical
+        potential limit and fermi_level.
 
         Args:
             chempots (dict):
@@ -991,10 +1011,10 @@ class DefectEntry(thermo.DefectEntry):
                 for a single limit, in the format:
                 ``{element symbol: chemical potential}``.
                 If manually specifying chemical potentials this way, you can
-                set the ``el_refs`` option with the DFT reference energies of
-                the elemental phases, in which case it is the formal chemical
+                set the ``el_refs`` option with the (QM/DFT) reference energies
+                of the elemental phases, in which case it is the formal chemical
                 potentials (i.e. relative to the elemental references) that
-                should be given here, otherwise the absolute (DFT) chemical
+                should be given here, otherwise the absolute (QM/DFT) chemical
                 potentials should be given.
 
                 If ``None`` (default), sets all chemical potentials to zero.
@@ -1028,11 +1048,14 @@ class DefectEntry(thermo.DefectEntry):
                 calculating formation energy. If ``None`` (default), will use
                 ``"vbm"`` from the ``calculation_metadata`` dict attribute if
                 present -- which corresponds to the VBM of the `bulk supercell`
-                calculation by default, unless ``bulk_band_gap_vr`` is set
+                calculation by default, unless ``bulk_band_gap_outputs`` is set
                 during defect parsing).
             fermi_level (float):
                 Value corresponding to the electron chemical potential,
                 referenced to the VBM eigenvalue. Default is 0 (i.e. the VBM).
+            missing_elts_warning (bool):
+                Whether to warn if chemical potentials are missing for any
+                elements involved in the defect. Default is ``True``.
 
         Returns:
             Formation energy value (float)
@@ -1040,8 +1063,28 @@ class DefectEntry(thermo.DefectEntry):
         if chempots is None:
             _no_chempots_warning("Formation energies (and concentrations)")
 
-        dft_chempots = _get_dft_chempots(chempots, el_refs, limit)
-        chempot_correction = 0 if dft_chempots is None else self._get_chempot_term(dft_chempots)
+        abs_chempots = _get_abs_chempots(chempots, el_refs, limit)
+        return self._formation_energy(
+            abs_chempots, vbm=vbm, fermi_level=fermi_level, missing_elts_warning=missing_elts_warning
+        )
+
+    def _formation_energy(
+        self,
+        abs_chempots: dict | None,
+        vbm: float | None = None,
+        fermi_level: float = 0,
+        missing_elts_warning: bool = True,
+    ) -> float:
+        """
+        Compute the formation energy from `already-resolved` single-limit
+        absolute (QM/DFT) chemical potentials (``{elt: chempot}``), or ``None``
+        for no chemical potentials).
+        """
+        chempot_correction = (
+            0
+            if abs_chempots is None
+            else self._get_chempot_term(abs_chempots, missing_elts_warning=missing_elts_warning)
+        )
         formation_energy = self.get_ediff() + chempot_correction
 
         if vbm is not None:
@@ -1066,7 +1109,7 @@ class DefectEntry(thermo.DefectEntry):
         Check if symmetry and degeneracy info is present in
         ``self.calculation_metadata``, and attempt to (re)-parse if not.
 
-        e.g. if the ``DefectEntry`` was generated with older versions of
+        e.g. if the |DefectEntry| was generated with older versions of
         ``doped``, manually, or with ``pymatgen-analysis-defects`` etc.
 
         Args:
@@ -1078,16 +1121,10 @@ class DefectEntry(thermo.DefectEntry):
                 ``pymatgen`` default of ``0.01`` to account for residual
                 structural noise in relaxed defect supercells. If set, then
                 site symmetries & degeneracies will be re-parsed/computed even
-                if already present in the ``DefectEntry`` object
+                if already present in the |DefectEntry| object
                 ``calculation_metadata``.
                 You may want to adjust for your system (e.g. if there are very
-                slight octahedral distortions etc.). If
-                ``fixed_symprec_and_dist_tol_factor`` is ``False`` (default),
-                this value will be automatically adjusted (up to 10x, down to
-                0.1x) until the identified equivalent sites from ``spglib``
-                have consistent point group symmetries. Setting ``verbose`` to
-                ``True`` will print information on the trialled ``symprec``
-                (and ``dist_tol_factor`` values).
+                slight octahedral distortions etc.).
                 (Default: None)
             bulk_symprec (float):
                 Symmetry precision to use for determining symmetry operations
@@ -1097,70 +1134,43 @@ class DefectEntry(thermo.DefectEntry):
                 for your system (e.g. if there are very slight octahedral
                 distortions etc.). If set, then site symmetries & degeneracies
                 will be re-parsed/computed even if already present in the
-                ``DefectEntry`` object ``calculation_metadata``.
-                If ``fixed_symprec_and_dist_tol_factor`` is ``False``
-                (default), this value will be automatically adjusted (up to
-                10x, down to 0.1x) until the identified equivalent sites from
-                ``spglib`` have consistent point group symmetries. Setting
-                ``verbose`` to ``True`` will print information on the trialled
-                ``symprec`` (and ``dist_tol_factor`` values).
+                |DefectEntry| object ``calculation_metadata``.
                 (Default: None)
             **kwargs:
                 Additional keyword arguments to pass to
                 ``get_all_equiv_sites`` /
                 ``get_equiv_frac_coords_in_primitive``, such as
-                ``dist_tol_factor``, ``fixed_symprec_and_dist_tol_factor``, and
-                ``verbose``, and/or ``Defect`` initialization (such as
-                ``oxi_state``, ``multiplicity``, ``dist_tol_factor``) in the
-                ``defect_and_info_from_structures`` function.
+                ``dist_tol_factor`` and ``verbose``, and/or |Defect|
+                initialization (such as ``oxi_state``, ``multiplicity``,
+                ``dist_tol_factor``) in the ``defect_and_info_from_structures``
+                function.
         """
-        from doped.utils.parsing import (
-            _num_electrons_from_charge_state,
-            _simple_spin_degeneracy_from_num_electrons,
-        )
         from doped.utils.symmetry import get_orientational_degeneracy, point_symmetry_from_defect_entry
 
         reparse = symprec is not None or bulk_symprec is not None
-        if "relaxed point symmetry" not in self.calculation_metadata or reparse:
+        if reparse or "relaxed point symmetry" not in self.calculation_metadata:
             try:
-                point_symm_and_periodicity_breaking = point_symmetry_from_defect_entry(
+                self.calculation_metadata["relaxed point symmetry"] = point_symmetry_from_defect_entry(
                     self,
                     relaxed=True,
-                    return_periodicity_breaking=True,
                     verbose=kwargs.get("verbose", False),
                     symprec=symprec,
-                    **{
-                        k: v
-                        for k, v in kwargs.items()
-                        if k in ["dist_tol_factor", "fixed_symprec_and_dist_tol_factor"]
-                    },
                 )
-                assert isinstance(point_symm_and_periodicity_breaking, tuple)  # typing (tuple returned)
-                (
-                    self.calculation_metadata["relaxed point symmetry"],
-                    self.calculation_metadata["periodicity_breaking_supercell"],
-                ) = point_symm_and_periodicity_breaking
 
             except Exception as e:
                 warnings.warn(
                     f"Unable to determine relaxed point group symmetry for {self.name}, got error:\n{e!r}"
                 )
-        if "bulk site symmetry" not in self.calculation_metadata or reparse:
+        if reparse or "bulk site symmetry" not in self.calculation_metadata:
             try:
                 self.calculation_metadata["bulk site symmetry"] = point_symmetry_from_defect_entry(
                     self,
                     relaxed=False,
                     symprec=bulk_symprec,
-                    **{
-                        k: v
-                        for k, v in kwargs.items()
-                        if k in ["dist_tol_factor", "fixed_symprec_and_dist_tol_factor", "verbose"]
-                    },
+                    **{k: v for k, v in kwargs.items() if k in ["dist_tol_factor", "verbose"]},
                 )
             except Exception as e:
                 warnings.warn(f"Unable to determine bulk site symmetry for {self.name}, got error:\n{e!r}")
-
-            from doped.utils.parsing import _update_defect_entry_structure_metadata
 
             structure_metadata_kwargs = kwargs
             if bulk_symprec is not None:  # only include if not None
@@ -1171,21 +1181,17 @@ class DefectEntry(thermo.DefectEntry):
                 **structure_metadata_kwargs,
             )  # re-determines site positions / multiplicities
 
-        if (
+        if reparse or (
             all(x in self.calculation_metadata for x in ["relaxed point symmetry", "bulk site symmetry"])
             and "orientational degeneracy" not in self.degeneracy_factors
-        ) or reparse:
+        ):
             try:
                 self.degeneracy_factors["orientational degeneracy"] = get_orientational_degeneracy(
                     relaxed_point_group=self.calculation_metadata["relaxed point symmetry"],
                     bulk_site_point_group=self.calculation_metadata["bulk site symmetry"],
                     symprec=symprec or 0.1,
                     bulk_symprec=bulk_symprec or 0.01,
-                    **{
-                        k: v
-                        for k, v in kwargs.items()
-                        if k in ["dist_tol_factor", "fixed_symprec_and_dist_tol_factor", "verbose"]
-                    },
+                    **{k: v for k, v in kwargs.items() if k in ["dist_tol_factor", "verbose"]},
                 )
             except Exception as e:
                 warnings.warn(
@@ -1194,11 +1200,73 @@ class DefectEntry(thermo.DefectEntry):
 
         if "spin degeneracy" not in self.degeneracy_factors:  # if not set, use simple spin degeneracy
             try:
+                from doped.utils.symmetry import (  # avoid circular import (symmetry imports core)
+                    _num_electrons_from_charge_state,
+                    _simple_spin_degeneracy_from_num_electrons,
+                )
+
                 self.degeneracy_factors["spin degeneracy"] = _simple_spin_degeneracy_from_num_electrons(
                     _num_electrons_from_charge_state(self.defect_supercell, self.charge_state)
                 )
             except Exception as e:
                 warnings.warn(f"Unable to determine spin degeneracy for {self.name}, got error:\n{e!r}")
+
+        self._warn_about_degeneracy_factors()  # warn if degeneracy factors are not present
+
+    def _warn_about_degeneracy_factors(self):
+        """
+        Warn about missing spin/orientational degeneracy factors (which affect
+        the computed defect concentrations / Fermi level), if relevant for this
+        |DefectEntry|.
+        """
+        if "spin degeneracy" not in self.degeneracy_factors:
+            warn_once(  # warn once per defect entry
+                f"'spin degeneracy' is not defined in the DefectEntry degeneracy_factors attribute "
+                f"for {self.name}. "
+                "This factor contributes to the degeneracy term 'g' in the defect concentration equation "
+                "(N_X = N*g*exp(-E/kT)) and is automatically computed when parsing with doped "
+                "(discussion in 10.1039/D2FD00043A, 10.1039/D3CS00432E, 10.1038/s41578-025-00879-y ...)."
+                "This will affect the computed defect concentration / Fermi level!\n"
+                "To avoid this, you can (re-)parse your defect(s) with doped, or manually set "
+                "'spin degeneracy' in the degeneracy_factors attribute(s) -- usually 2 for odd-electron "
+                "defect species and 1 for even-electron).",
+            )
+
+        if (
+            "orientational degeneracy" not in self.degeneracy_factors
+            and self.defect.defect_type != core.DefectType.Interstitial
+        ):
+            warn_once(  # warn once per defect entry
+                f"'orientational degeneracy' is not defined in the DefectEntry degeneracy_factors "
+                f"attribute for {self.name}. This factor contributes to the "
+                "degeneracy term 'g' in the defect concentration equation (N_X = N*g*exp(-E/kT) -- "
+                "discussion in 10.1039/D2FD00043A, 10.1039/D3CS00432E, 10.1038/s41578-025-00879-y ... "
+                "-- and is automatically computed when parsing with doped, if possible. This will affect "
+                "the computed defect concentrations / Fermi level!\n"
+                "To avoid this, you can (re-)parse your defects with doped (if not tried already), or "
+                "manually set 'orientational degeneracy' in the degeneracy_factors attribute(s).",
+            )
+
+    @staticmethod
+    def _dilute_per_site_concentration(
+        formation_energy: float | np.ndarray,
+        temperature: float,
+        degeneracy_factor: float | np.ndarray = 1.0,
+    ) -> float | np.ndarray:
+        """
+        Dilute-limit per-site concentration(s) ``g * exp(-E_f/kT)``, floored at
+        a minimum of 1e-150 for numerical stability.
+
+        Operates on scalars or arrays (natively vectorised). The 1e-150 floor
+        roughly corresponds to one 1e-100 defects per Earth volume (~10^27
+        cm^3; ~10^23 sites per cm^3 ~> 10^50 sites per Earth); setting it to
+        1e-50 can cause some oddities with the site competition routine (though
+        only affecting low-concentration defects).
+        """
+        # Note: Could in future operate in logspace (logsumexp), as in py-sc-fermi, but so far unnecessary
+        with np.errstate(over="ignore"):
+            exp_factor = np.exp(-formation_energy / (_kB * temperature))
+            return np.maximum(exp_factor * degeneracy_factor, 1e-150)
 
     def equilibrium_concentration(
         self,
@@ -1216,7 +1284,7 @@ class DefectEntry(thermo.DefectEntry):
     ) -> float:
         r"""
         Compute the `equilibrium` concentration (in cm^-3) for the
-        ``DefectEntry`` at a given chemical potential limit, fermi_level and
+        |DefectEntry| at a given chemical potential limit, fermi_level and
         temperature, assuming the dilute limit approximation.
 
         Note that these are the `equilibrium` defect concentrations!
@@ -1294,7 +1362,7 @@ class DefectEntry(thermo.DefectEntry):
                 use ``"vbm"`` from the ``calculation_metadata`` dict attribute
                 if present -- which corresponds to the VBM of the
                 `bulk supercell` calculation by default, unless
-                ``bulk_band_gap_vr`` is set during defect parsing.
+                ``bulk_band_gap_outputs`` is set during defect parsing.
             fermi_level (float):
                 Value corresponding to the electron chemical potential,
                 referenced to the VBM. Default is 0 (i.e. the VBM).
@@ -1310,7 +1378,7 @@ class DefectEntry(thermo.DefectEntry):
                 ``pymatgen`` default of ``0.01`` to account for residual
                 structural noise in relaxed defect supercells. If set, then
                 site symmetries & degeneracies will be re-parsed/computed even
-                if already present in the ``DefectEntry`` object
+                if already present in the |DefectEntry| object
                 ``calculation_metadata``. You may want to adjust for your
                 system (e.g. if there are very slight octahedral distortions
                 etc.).
@@ -1359,57 +1427,20 @@ class DefectEntry(thermo.DefectEntry):
         """
         self._parse_and_set_symmetries_and_degeneracies(symprec=symprec, **kwargs)
 
-        if "spin degeneracy" not in self.degeneracy_factors:
-            warnings.warn(
-                "'spin degeneracy' is not defined in the DefectEntry degeneracy_factors attribute. "
-                "This factor contributes to the degeneracy term 'g' in the defect concentration equation "
-                "(N_X = N*g*exp(-E/kT)) and is automatically computed when parsing with doped "
-                "(discussion in 10.1039/D2FD00043A, 10.1039/D3CS00432E, 10.1038/s41578-025-00879-y ...)."
-                "This will affect the computed defect concentration / Fermi level!\n"
-                "To avoid this, you can (re-)parse your defect(s) with doped, or manually set "
-                "'spin degeneracy' in the degeneracy_factors attribute(s) -- usually 2 for odd-electron "
-                "defect species and 1 for even-electron)."
-            )
-
-        if (
-            "orientational degeneracy" not in self.degeneracy_factors
-            and self.defect.defect_type != core.DefectType.Interstitial
-        ):
-            warnings.warn(
-                "'orientational degeneracy' is not defined in the DefectEntry degeneracy_factors "
-                "attribute (for this vacancy/substitution defect). This factor contributes to the "
-                "degeneracy term 'g' in the defect concentration equation (N_X = N*g*exp(-E/kT) -- "
-                "discussion in 10.1039/D2FD00043A, 10.1039/D3CS00432E, 10.1038/s41578-025-00879-y ... "
-                "-- and is automatically computed when parsing with doped if possible (if the defect "
-                "supercell doesn't break the host periodicity). This will affect the computed defect "
-                "concentrations / Fermi level!\n"
-                "To avoid this, you can (re-)parse your defects with doped (if not tried already), or "
-                "manually set 'orientational degeneracy' in the degeneracy_factors attribute(s)."
-            )
-
-        if self.calculation_metadata.get("periodicity_breaking_supercell", False):
-            warnings.warn(_orientational_degeneracy_warning)
-
         if formation_energy is None:
             formation_energy = self.formation_energy(  # if chempots is None, this will throw warning
                 chempots=chempots, limit=limit, el_refs=el_refs, vbm=vbm, fermi_level=fermi_level
             )
 
         with np.errstate(over="ignore"):
-            exp_factor = np.exp(
-                -formation_energy / (constants_value("Boltzmann constant in eV/K") * temperature)
-            )
-
             degeneracy_factor = (
-                np.prod(list(self.degeneracy_factors.values())) if self.degeneracy_factors else 1
+                float(np.prod(list(self.degeneracy_factors.values()))) if self.degeneracy_factors else 1.0
             )
-            # set minimum per-site concentration for numerical stability; 1e-150 roughly corresponds to one
-            # 1e-100 defects per Earth volume (~10^27 cm^3); ~10^23 sites per cm^3 ~> 10^50 sites per Earth
-            # setting to 1e-50 can cause some oddities with the site competition routine (doesn't affect
-            # main results as it only affects low concentration defects though)
-            per_site_concentration = np.maximum(exp_factor * degeneracy_factor, 1e-150)
-            if site_competition:
-                per_site_concentration /= 1 + per_site_concentration
+            per_site_concentration = self._dilute_per_site_concentration(
+                formation_energy, temperature, degeneracy_factor
+            )
+            if site_competition:  # use 1 - 1/(1+x) instead of x/(1+x); equivalent but more stable
+                per_site_concentration = 1.0 - 1.0 / (1.0 + per_site_concentration)
             elif site_competition is not None:  # cap max at 100% site concentration (obvs unphysical at
                 # this point anyway, this just makes it less so and stabilises some numerics)
                 # note that this sets the max at N_sites, rather than N_site * g_config,
@@ -1418,7 +1449,7 @@ class DefectEntry(thermo.DefectEntry):
                 per_site_concentration = np.minimum(per_site_concentration, 1)
 
             if per_site:
-                return per_site_concentration
+                return float(per_site_concentration)
 
             return self.bulk_site_concentration * per_site_concentration
 
@@ -1430,15 +1461,13 @@ class DefectEntry(thermo.DefectEntry):
         V_O in SrTiO3, returns the site concentration of (symmetry-equivalent)
         oxygen atoms in SrTiO3).
         """
-        volume_in_cm3 = self.defect.volume * 1e-24  # convert volume in Å^3 to cm^3
+        volume_in_cm3 = self.defect.volume * 1e-24  # convert volume in Å^3 to cm^3
         return self.defect.multiplicity / volume_in_cm3
 
     def __repr__(self):
         """
-        Returns a string representation of the ``DefectEntry`` object.
+        Returns a string representation of the |DefectEntry| object.
         """
-        from doped.utils.parsing import _get_bulk_supercell
-
         bulk_supercell = _get_bulk_supercell(self)
         try:
             defect_name = self.defect.name
@@ -1460,29 +1489,41 @@ class DefectEntry(thermo.DefectEntry):
 
     def __eq__(self, other) -> bool:
         """
-        Determine whether two ``DefectEntry`` objects are equal, by comparing
-        ``self.name``, ``self.sc_entry_energy``, ``self.bulk_entry_energy`` and
-        ``self.corrections`` (i.e. name and energy match).
+        Determine whether two |DefectEntry| objects are equal, by comparing
+        ``self.name``, ``self.sc_entry_energy``, ``self.bulk_entry_energy``,
+        ``self.corrections`` and ``self.defect`` (i.e. name, energy,
+        corrections and defect match, to determine equality).
+
+        Much faster than the raw ``pymatgen-analysis-defects`` data-class
+        version, using cheap early breaking and only reaching expensive defect
+        (structure) comparison when absolutely necessary.
         """
+        if self is other:
+            return True
+        if not isinstance(other, DefectEntry):
+            return NotImplemented
         return (
             self.name == other.name
             and self.sc_entry_energy == other.sc_entry_energy
             and self.bulk_entry_energy == other.bulk_entry_energy
             and self.corrections == other.corrections
+            and self.defect == other.defect
         )
 
     def __hash__(self):
         """
-        Hash the ``DefectEntry`` object by its name, supercell energy, bulk
-        energy and corrections (i.e. defined by name and energy, as in the
-        ``__eq__`` method).
+        Hash the |DefectEntry| object by its name, supercell energy, bulk
+        energy and corrections.
+
+        All fields hashed here are compared exactly by ``__eq__``, in addition
+        to ``self.defect`` (which accounts for symmetry equivalency).
         """
         return hash(
-            (
+            (  # these fields should not be mutated while the entry is in a ``set``/``dict``
                 self.name,
                 self.sc_entry_energy,
                 self.bulk_entry_energy,
-                tuple(sorted(self.corrections.values())),
+                tuple(sorted(self.corrections.items())),
             )
         )
 
@@ -1499,10 +1540,10 @@ class DefectEntry(thermo.DefectEntry):
         if self.bulk_entry is None:
             return None
 
-        if hasattr(self, "_bulk_entry_energy") and self._bulk_entry_hash == hash(self.bulk_entry):
-            return self._bulk_entry_energy
+        if getattr(self, "_bulk_entry_ref", None) is self.bulk_entry:  # staleness guarded by object id
+            return self._bulk_entry_energy  # ~8x faster then ComputedEntry.energy (due to corrections)
 
-        self._bulk_entry_hash = hash(self.bulk_entry)
+        self._bulk_entry_ref = self.bulk_entry
         self._bulk_entry_energy = self.bulk_entry.energy
 
         return self._bulk_entry_energy
@@ -1517,29 +1558,34 @@ class DefectEntry(thermo.DefectEntry):
         reducing compute times when looping over formation energy /
         concentration functions.
         """
-        if hasattr(self, "_sc_entry_energy") and self._sc_entry_hash == hash(self.sc_entry):
-            return self._sc_entry_energy
+        if self.sc_entry is None:
+            return None
 
-        self._sc_entry_hash = hash(self.sc_entry)
+        if getattr(self, "_sc_entry_ref", None) is self.sc_entry:  # staleness guarded by object id
+            return self._sc_entry_energy  # ~8x faster then ComputedEntry.energy (due to corrections)
+
+        self._sc_entry_ref = self.sc_entry
         self._sc_entry_energy = self.sc_entry.energy
 
         return self._sc_entry_energy
 
-    @property
+    @cached_property  # efficiency, particularly w/``prune_to_stable_entries``
     def is_shallow(self) -> bool:
         """
-        Whether the ``DefectEntry`` is determined to be a shallow (perturbed
+        Whether the |DefectEntry| is determined to be a shallow (perturbed
         host) state, based on ``pydefect`` eigenvalue analysis, or not.
         """
         return is_shallow(self)
 
     def plot_site_displacements(
         self,
+        relative_to_defect: bool = True,
         separated_by_direction: bool = False,
         relaxed_distances: bool = False,
-        relative_to_defect: bool = False,
         vector_to_project_on: list | None = None,
         use_plotly: bool = False,
+        ax: "mpl.axes.Axes | None" = None,
+        fig: "go.Figure | None" = None,
         style_file: PathLike | None = "",
     ):
         """
@@ -1549,11 +1595,36 @@ class DefectEntry(thermo.DefectEntry):
         Set ``use_plotly = True`` to get an interactive ``plotly`` plot, useful
         for analysis!
 
+        The plot mode depends on the combination of options:
+
+        - ``relative_to_defect=True`` (default): Single-panel signed
+          displacement along the defect -> atom direction (negative = towards
+          defect).
+
+        - ``relative_to_defect=False``: Single-panel absolute displacement vs.
+          distance to defect.
+
+        - ``vector_to_project_on=[x,y,z]``: 2-panel plot showing displacement
+          parallel and perpendicular to the given vector.
+
+        - ``separated_by_direction=True``: 3-panel plot showing the ``x``,
+          ``y``, ``z`` displacement components separately.
+
+        ``separated_by_direction`` and ``vector_to_project_on`` are mutually
+        exclusive, and if either is set then ``relative_to_defect`` is set to
+        ``False``.
+
         Args:
+            defect_entry (|DefectEntry|): |DefectEntry| object.
+            relative_to_defect (bool):
+                Whether to plot the signed displacements along the line from
+                the (relaxed) defect site to that atom. Negative values
+                indicate the atom moves towards the defect (compressive
+                strain), positive values indicate the atom moves away from the
+                defect (tensile strain). Default is ``True``.
             separated_by_direction (bool):
-                Whether to plot the site displacements separated by the
-                x, y and z directions (True) or all together (False).
-                Defaults to False.
+                Whether to plot site displacements separated into ``x``, ``y``,
+                ``z`` components (3-panel figure). Default is ``False``.
             relaxed_distances (bool):
                 Whether to use the atomic positions in the `relaxed` defect
                 supercell for ``'Distance to defect'``,
@@ -1561,85 +1632,299 @@ class DefectEntry(thermo.DefectEntry):
                 ``'Displacement wrt defect'`` values (``True``), or unrelaxed
                 positions (i.e. the bulk structure positions)(``False``).
                 Defaults to ``False``.
-            relative_to_defect (bool):
-                Whether to plot the signed displacements along the line from
-                the defect site to that atom. Negative values indicate the atom
-                moves towards the defect (compressive strain), positive values
-                indicate the atom moves away from the defect (tensile strain).
-                Uses the *relaxed* defect position as reference.
-            vector_to_project_on:
+            vector_to_project_on (list):
                 Direction to project the site displacements along
-                (e.g. [0, 0, 1]). Defaults to ``None`` (displacements are given
-                as vectors in Cartesian space).
+                (e.g. ``[0, 0, 1]``). Produces a 2-panel figure showing
+                displacement parallel and perpendicular to the given vector.
+                Defaults to ``None`` (i.e. don't project displacements).
             use_plotly (bool):
-                Whether to use ``plotly`` (``True``) or ``matplotlib``
-                (``False``; default). Set to ``True`` to get an interactive
-                plot.
+                Whether to use ``plotly`` for plotting. Default is ``False``
+                (i.e. use ``matplotlib`` for plotting). Set to ``True`` to get
+                an interactive plot.
+            ax (matplotlib.axes.Axes or sequence of matplotlib.axes.Axes):
+                Optional ``matplotlib`` ``Axes`` to plot on. If ``None``, a new
+                figure and axes are created. For single-panel modes (default),
+                provide a single ``Axes``. For multi-panel modes, provide a
+                matching sequence of ``Axes``: 2 axes for
+                ``vector_to_project_on``, 3 axes for
+                ``separated_by_direction``. A ``ValueError`` is raised if the
+                wrong number of axes is supplied. Only used with
+                ``use_plotly=False``. Default is ``None``.
+            fig (plotly.graph_objects.Figure):
+                Optional ``plotly`` ``Figure`` to add traces to. If ``None``, a
+                new figure is created (including the required subplot layout
+                and titles for multi-panel modes). When supplying an existing
+                figure for multi-panel modes, it must already have the correct
+                number of subplots configured (2 for ``vector_to_project_on``,
+                3 for ``separated_by_direction``). Only used with
+                ``use_plotly=True``. Default is ``None``.
             style_file (PathLike):
-                Path to a ``matplotlib`` style file to use for the plot. If
-                ``None`` (default), uses the default ``doped`` style file.
+                Path to a ``matplotlib`` style file. If not set, uses the
+                ``doped`` default displacement plotting style.
         """
         from doped.utils.displacements import plot_site_displacements
 
         return plot_site_displacements(
             defect_entry=self,
+            relative_to_defect=relative_to_defect,
             separated_by_direction=separated_by_direction,
             relaxed_distances=relaxed_distances,
-            relative_to_defect=relative_to_defect,
             vector_to_project_on=vector_to_project_on,
             use_plotly=use_plotly,
+            ax=ax,
+            fig=fig,
             style_file=style_file,
         )
 
 
+_RENAMED_CALCULATION_METADATA_KEYS = {  # pre-v4.0 (VASP-specific) names, for previously-saved
+    "defect_planar_averaged_potentials": "defect_locpot_dict",  # ``DefectEntry``\\s
+    "bulk_planar_averaged_potentials": "bulk_locpot_dict",
+}  # TODO: remove old-key handling in a future release
+
+
+def _get_calculation_metadata(defect_entry, key: str, default=None):
+    """
+    Get ``key`` from ``defect_entry.calculation_metadata``, falling back to the
+    pre-v4.0 (calculator-specific) key name if present -- so that previously-
+    parsed and saved |DefectEntry| objects continue to work.
+
+    Args:
+        defect_entry (|DefectEntry|):
+            The defect entry whose ``calculation_metadata`` to query.
+        key (str):
+            The (current, calculator-agnostic) metadata key.
+        default:
+            Value to return if neither the current nor the old key is
+            present. Default is ``None``.
+
+    Returns:
+        The metadata value, or ``default``.
+    """
+    calculation_metadata = getattr(defect_entry, "calculation_metadata", None) or {}
+    if key in calculation_metadata:
+        return calculation_metadata[key]
+    return calculation_metadata.get(_RENAMED_CALCULATION_METADATA_KEYS.get(key, key), default)
+
+
+def _get_bulk_supercell(defect_entry: "DefectEntry"):
+    if hasattr(defect_entry, "bulk_supercell") and defect_entry.bulk_supercell:
+        return defect_entry.bulk_supercell
+
+    if (
+        hasattr(defect_entry, "bulk_entry")
+        and defect_entry.bulk_entry
+        and hasattr(defect_entry.bulk_entry, "structure")
+        and defect_entry.bulk_entry.structure
+    ):
+        return defect_entry.bulk_entry.structure
+
+    return None
+
+
+def _get_defect_supercell(defect_entry: "DefectEntry"):
+    if hasattr(defect_entry, "defect_supercell") and defect_entry.defect_supercell:
+        return defect_entry.defect_supercell
+
+    if (
+        hasattr(defect_entry, "sc_entry")
+        and defect_entry.sc_entry
+        and hasattr(defect_entry.sc_entry, "structure")
+        and defect_entry.sc_entry.structure
+    ):
+        return defect_entry.sc_entry.structure
+
+    return None
+
+
+def _get_defect_supercell_frac_coords(
+    defect_entry: "DefectEntry", relaxed=True
+) -> np.ndarray | tuple[float, float, float] | None:
+    sc_defect_frac_coords: np.ndarray | tuple[float, float, float] | None = (
+        defect_entry.sc_defect_frac_coords
+    )
+    site = None
+
+    if not relaxed:
+        site = _get_defect_supercell_site(defect_entry, relaxed=False)
+    if sc_defect_frac_coords is None and site is None:
+        site = _get_defect_supercell_site(defect_entry)
+    if site is not None:
+        sc_defect_frac_coords = site.frac_coords
+
+    return sc_defect_frac_coords
+
+
+def _get_defect_supercell_site(defect_entry: "DefectEntry", relaxed=True, **kwargs) -> PeriodicSite | None:
+    def _return_defect_supercell_site(defect_entry: "DefectEntry", relaxed=True):
+        if relaxed or defect_entry.defect.defect_type == core.DefectType.Interstitial:
+            # always relaxed site for interstitials (note that "bulk_site" may be guessed initial site if
+            # it is close enough to the relaxed site):
+            if site := getattr(defect_entry, "defect_supercell_site", None):
+                return site
+
+            if defect_entry.sc_defect_frac_coords is not None:
+                return PeriodicSite(
+                    defect_entry.defect.site.species,
+                    defect_entry.sc_defect_frac_coords,
+                    _get_defect_supercell(defect_entry).lattice,
+                )
+
+        # otherwise we use ``bulk_site``, for relaxed = False (vacancies & substitutions)
+        if (
+            hasattr(defect_entry, "calculation_metadata")
+            and defect_entry.calculation_metadata
+            and defect_entry.calculation_metadata.get("bulk_site")
+        ):
+            return defect_entry.calculation_metadata.get("bulk_site")
+
+        return None
+
+    if defect_supercell_site := _return_defect_supercell_site(defect_entry, relaxed=relaxed):
+        return defect_supercell_site
+
+    # otherwise need to reparse info:
+    _update_defect_entry_structure_metadata(defect_entry, **kwargs)
+
+    return _return_defect_supercell_site(defect_entry, relaxed=relaxed)
+
+
+def _update_defect_entry_structure_metadata(
+    defect_entry: "DefectEntry", overwrite: bool = False, **kwargs
+):
+    """
+    Helper function to reparse the defect site information for a given
+    |DefectEntry|, updating the relevant attributes and calculation metadata.
+
+    Args:
+        defect_entry (|DefectEntry|):
+            The |DefectEntry| object for which to update the defect site
+            information.
+        overwrite (bool):
+            Whether to overwrite existing |DefectEntry| attributes with the
+            newly parsed values. Default is ``False`` (i.e. only update if the
+            attributes are not already set).
+        **kwargs:
+            Keyword arguments to pass to ``get_equiv_frac_coords_in_primitive``
+            (such as ``symprec`` and ``dist_tol_factor``) and/or |Defect|
+            initialization (such as ``oxi_state``, ``multiplicity``,
+            ``symprec``, ``dist_tol_factor``) in the
+            ``defect_and_info_from_structures`` function.
+    """
+    from doped.parsing import defect_and_info_from_structures
+
+    bulk_supercell = _get_bulk_supercell(defect_entry)
+    defect_supercell = _get_defect_supercell(defect_entry)
+    (
+        defect,
+        defect_site,
+        defect_structure_metadata,
+    ) = defect_and_info_from_structures(
+        defect_supercell,
+        bulk_supercell,
+        _parameter_order_warn=False,
+        **kwargs,  # pass any additional kwargs (e.g. oxidation state, multiplicity, etc.)
+    )
+    if not getattr(defect_entry, "calculation_metadata", None):
+        defect_entry.calculation_metadata = {}
+
+    # update any missing calculation_metadata (``is None`` rather than falsiness, for e.g. "..._index" = 0)
+    for k, v in defect_structure_metadata.items():
+        if defect_entry.calculation_metadata.get(k) is None or overwrite:
+            defect_entry.calculation_metadata[k] = v
+
+    for attr_name, value in {
+        "defect": defect,
+        "sc_defect_frac_coords": defect_site.frac_coords,  # _relaxed_ defect site
+        "defect_supercell_site": defect_site,
+        "defect_supercell": defect_supercell,
+        "bulk_supercell": bulk_supercell,
+    }.items():
+        if getattr(defect_entry, attr_name, None) is None or overwrite:
+            setattr(defect_entry, attr_name, value)
+
+
+def template_defect_entry_from_structures(
+    defect_supercell: Structure, bulk_supercell: Structure, **kwargs
+) -> DefectEntry:
+    """
+    Helper function to create a template/partial |DefectEntry| from the input
+    bulk and defect supercells.
+
+    Uses ``defect_and_info_from_structures`` to extract the defect structural
+    information, and creates a corresponding |DefectEntry| object (which has
+    no ``bulk_entry`` and a fake zero-energy ``sc_entry``, and so cannot be
+    used for energy analyses). Primarily intended for internal usage in
+    ``doped`` parsing/analysis functions, but can be useful in other workflows.
+
+    Args:
+        defect_supercell (|Structure|):
+            The defect supercell structure.
+        bulk_supercell (|Structure|):
+            The bulk supercell structure.
+        **kwargs:
+            Keyword arguments to pass to ``get_equiv_frac_coords_in_primitive``
+            (such as ``symprec`` and ``dist_tol_factor``) and/or |Defect|
+            initialization (such as ``oxi_state``, ``multiplicity``,
+            ``symprec``, ``dist_tol_factor``) in the
+            ``defect_and_info_from_structures`` function.
+
+    Returns:
+        DefectEntry:
+            A partial |DefectEntry| object containing the defect and defect
+            site information, but no ``bulk_entry`` and a zero-energy
+            ``sc_entry``.
+    """
+    from doped.parsing import defect_and_info_from_structures
+
+    (
+        defect,
+        defect_site,
+        defect_structure_metadata,
+    ) = defect_and_info_from_structures(
+        defect_supercell,
+        bulk_supercell,
+        _parameter_order_warn=False,
+        **kwargs,  # pass any additional kwargs (e.g. oxidation state, multiplicity, etc.)
+    )
+
+    return DefectEntry(
+        # pmg attributes:
+        defect=defect,  # this corresponds to _unrelaxed_ defect
+        charge_state=0,
+        sc_entry=ComputedStructureEntry(
+            structure=bulk_supercell,
+            energy=0.0,  # needs to be set, so set to 0.0
+        ),
+        sc_defect_frac_coords=defect_site.frac_coords,  # _relaxed_ site (except for vacancies)
+        bulk_entry=None,
+        # doped attributes:
+        name="Partial Defect Entry",
+        defect_supercell_site=defect_site,  # _relaxed_ defect site
+        defect_supercell=defect_supercell,
+        bulk_supercell=bulk_supercell,
+        calculation_metadata=defect_structure_metadata,  # only structural metadata here
+    )
+
+
 def is_shallow(defect_entry: DefectEntry, default: bool = False) -> bool:
     """
-    Return whether a ``DefectEntry`` is determined to be a shallow (perturbed
+    Return whether a |DefectEntry| is determined to be a shallow (perturbed
     host) state, based on ``pydefect`` eigenvalue analysis.
 
     Args:
-        defect_entry (DefectEntry):
-            ``doped`` ``DefectEntry`` object.
+        defect_entry (|DefectEntry|):
+            ``doped`` |DefectEntry| object.
         default (bool):
             Default value to return if the eigenvalue analysis fails
             (e.g. if eigenvalue data is not present).
             Default is ``False``.
     """
     try:
-        return defect_entry.get_eigenvalue_analysis(plot=False).is_shallow  # type: ignore
+        analysis = defect_entry.get_eigenvalue_analysis(plot=False, _parameter_order_warn=False)
+        return cast("BandEdgeStates", analysis).is_shallow  # plot=False returns only ``BandEdgeStates``
     except Exception:
         return default
-
-
-def _parse_procar(procar: PathLike | Procar | None = None):
-    """
-    Parse the input path or ``pymatgen`` ``Procar`` to a ``Procar`` object in
-    the correct format, for eigenvalue analysis.
-
-    Args:
-        procar (PathLike, Procar):
-            Either a path to the ``VASP`` ``PROCAR``` output file (with
-            ``LORBIT > 10`` in the ``INCAR``) or a``pymatgen`` ``Procar``.
-
-    Returns:
-        Procar: The parsed ``Procar`` object in ``pymatgen`` format.
-    """
-    from pymatgen.electronic_structure.core import Spin
-
-    from doped.utils.parsing import get_procar
-
-    if not hasattr(procar, "data"):  # not a parsed Procar object
-        if procar and hasattr(procar, "proj_data") and not isinstance(procar, PathLike | Procar):
-            if procar._is_soc:
-                procar.data = {Spin.up: procar.proj_data[0]}
-            else:
-                procar.data = {Spin.up: procar.proj_data[0], Spin.down: procar.proj_data[1]}
-            del procar.proj_data
-
-        elif isinstance(procar, PathLike):  # path to PROCAR file
-            procar = get_procar(procar)
-
-    return procar
 
 
 def _no_chempots_warning(property="Formation energies (and concentrations)"):
@@ -1649,9 +1934,9 @@ def _no_chempots_warning(property="Formation energies (and concentrations)"):
     )
 
 
-def _get_dft_chempots(chempots: dict | None, el_refs: dict | None = None, limit: str | None = None):
+def _get_abs_chempots(chempots: dict | None, el_refs: dict | None = None, limit: str | None = None):
     """
-    Parse the DFT chempots from the input chempots and limit.
+    Parse the absolute (e.g. DFT) chempots from the input chempots and limit.
     """
     from doped.thermodynamics import _parse_chempots, _parse_limit
 
@@ -1688,7 +1973,7 @@ def _guess_and_set_struct_oxi_states(structure: Structure) -> Structure | bool:
     pretty wild).
 
     Args:
-        structure (Structure):
+        structure (|Structure|):
             The structure for which to guess the oxidation states.
 
     Returns:
@@ -1724,7 +2009,7 @@ def _guess_and_set_struct_oxi_states_icsd_prob(
     the ``pymatgen``-tabulated ICSD oxidation state probabilities.
 
     Args:
-        structure (Structure):
+        structure (|Structure|):
             The structure for which to guess the oxidation states.
         try_without_max_sites (bool):
             Whether to try to guess the oxidation states
@@ -1746,17 +2031,15 @@ def _guess_and_set_struct_oxi_states_icsd_prob(
                 return structure
 
     # else try to use the reduced cell since oxidation state assignment scales poorly with system size:
-    try:
-        attempt = 0
-        structure.add_oxidation_state_by_guess(max_sites=-1)
-        while (  # check oxi_states assigned and not all zero:
-            attempt < 3 and all(specie.oxi_state == 0 for specie in structure.species)
-        ) or not all(np.isclose(int(specie.oxi_state), specie.oxi_state) for specie in structure.species):
-            attempt += 1
-            if attempt == 1:
-                structure.add_oxidation_state_by_guess(max_sites=-1, all_oxi_states=True)
-            elif attempt == 2:
-                structure.add_oxidation_state_by_guess()
+    try:  # retry with broader guesses if oxi states are all zero or not whole numbers:
+        for kwargs in ({"max_sites": -1}, {"max_sites": -1, "all_oxi_states": True}, {}):
+            structure.add_oxidation_state_by_guess(**kwargs)
+            if not all(specie.oxi_state == 0 for specie in structure.species) and all(
+                np.isclose(int(specie.oxi_state), specie.oxi_state) for specie in structure.species
+            ):
+                break
+        if not all(np.isclose(int(specie.oxi_state), specie.oxi_state) for specie in structure.species):
+            return False  # non-integer (e.g. mixed-valence average) oxidation states from every guess
     except Exception:
         structure.add_oxidation_state_by_guess()
 
@@ -1775,7 +2058,7 @@ def guess_and_set_struct_oxi_states(structure: Structure, try_without_max_sites:
     ICSD oxidation state probabilities to guess.
 
     Args:
-        structure (Structure):
+        structure (|Structure|):
             The structure for which to guess the oxidation states.
         try_without_max_sites (bool):
             Whether to try to guess the oxidation states
@@ -1811,7 +2094,7 @@ def guess_and_set_oxi_states_with_timeout(
     timeouts) to guess.
 
     Args:
-        structure (Structure):
+        structure (|Structure|):
             The structure for which to guess the oxidation states.
         timeout_1 (float):
             Timeout in seconds for the second attempt to guess the oxidation
@@ -1842,13 +2125,13 @@ def guess_and_set_oxi_states_with_timeout(
 
     if (  # if BVAnalyzer failed and cost estimate is high, break early:
         (
-            break_early_if_expensive or mp.current_process().daemon
+            break_early_if_expensive or _mp.current_process().daemon
         )  # if in a daemon process, can't spawn new `Process`s
-        and _rough_oxi_state_cost_icsd_prob_from_comp(structure.composition) > 1e6
+        and _rough_oxi_state_cost_icsd_prob_from_comp(structure.composition) > 1.4e8  # ~10 s
     ):
         structure_with_oxi = False
 
-    if mp.current_process().daemon:  # if in a daemon process, can't spawn new `Process`s
+    elif _mp.current_process().daemon:  # if in a daemon process, can't spawn new `Process`s
         structure_with_oxi = _guess_and_set_struct_oxi_states_icsd_prob(structure)
 
     else:
@@ -1946,10 +2229,11 @@ def _guess_and_set_struct_oxi_states_icsd_prob_process(structure, queue, try_wit
 
     For internal ``doped`` usage.
     """
-    if structure_with_oxi := _guess_and_set_struct_oxi_states_icsd_prob(structure, try_without_max_sites):
-        queue.put(structure_with_oxi)
-    else:
-        queue.put(False)
+    try:
+        structure_with_oxi = _guess_and_set_struct_oxi_states_icsd_prob(structure, try_without_max_sites)
+    except Exception:  # e.g. unknown elements; must put a result, else ``queue.get()`` hangs
+        structure_with_oxi = False
+    queue.put(structure_with_oxi or False)
 
 
 def _guess_and_set_oxi_states_with_timeout_icsd_prob(
@@ -1969,7 +2253,7 @@ def _guess_and_set_oxi_states_with_timeout_icsd_prob(
     tricky cases), and if that times out, tries without ``max_sites=-1``.
 
     Args:
-        structure (Structure):
+        structure (|Structure|):
             The structure for which to guess the oxidation states.
         timeout_1 (float):
             Timeout in seconds for the first attempt to guess the oxidation
@@ -1983,9 +2267,9 @@ def _guess_and_set_oxi_states_with_timeout_icsd_prob(
             The structure with oxidation states guessed and set, or ``False``
             if oxidation states could not be guessed.
     """
-    queue = mp.SimpleQueue()
+    queue = _mp.SimpleQueue()
 
-    guess_oxi_process_wout_max_sites = mp.Process(
+    guess_oxi_process_wout_max_sites = _mp.Process(
         target=_guess_and_set_struct_oxi_states_icsd_prob_process, args=(structure, queue, True)
     )  # try without max sites first, if fails, try with max sites
     guess_oxi_process_wout_max_sites.start()
@@ -1995,7 +2279,7 @@ def _guess_and_set_oxi_states_with_timeout_icsd_prob(
         guess_oxi_process_wout_max_sites.terminate()
         guess_oxi_process_wout_max_sites.join()
 
-        guess_oxi_process = mp.Process(
+        guess_oxi_process = _mp.Process(
             target=_guess_and_set_struct_oxi_states_icsd_prob_process,
             args=(structure, queue, False),
         )
@@ -2018,6 +2302,13 @@ def _rough_oxi_state_cost_icsd_prob_from_comp(comp: str | Composition, max_sites
     A cost function which roughly estimates the computational cost of guessing
     the oxidation states of a given composition, using the ICSD oxidation state
     probabilities approach.
+
+    Follows ``pymatgen``'s ``Composition.oxi_state_guesses()`` algorithm, which
+    enumerates the oxidation state combinations of each element, then all
+    combinations of their distinct oxidation state sums. The returned cost is
+    roughly the number of sum combinations, at ~1.4e7 per second on a modern
+    CPU, with the (vectorised, ~20x cheaper per operation) enumeration of
+    per-element combinations scaled to match.
     """
     if isinstance(comp, str):
         comp = Composition(comp)
@@ -2025,27 +2316,39 @@ def _rough_oxi_state_cost_icsd_prob_from_comp(comp: str | Composition, max_sites
     if max_sites:
         comp, _factor = comp.get_reduced_composition_and_factor()
 
-    el_amt = comp.get_el_amt_dict()
-    elements = list(el_amt)
+    combos_cost, num_sum_combos = 0, 1
+    for el, amt in comp.get_el_amt_dict().items():
+        oxi_states = Element(el).icsd_oxidation_states or Element(el).common_oxidation_states or (0,)
+        num_atoms = int(amt)
+        num_combos = comb(len(oxi_states) + num_atoms - 1, num_atoms)
+        num_sums = min(num_combos, num_atoms * (max(oxi_states) - min(oxi_states)) + 1)  # distinct sums
+        combos_cost += num_combos * (num_atoms + num_sums)
+        num_sum_combos *= num_sums
 
-    def num_possible_combinations(n, r):
-        from math import factorial
-
-        return factorial(n + r - 1) / factorial(r) / factorial(n - 1)
-
-    return np.prod(
-        [
-            num_possible_combinations(
-                len(Element(el).icsd_oxidation_states or Element(el).oxidation_states), int(el_amt[el])
-            )
-            for el in elements
-        ]
-    )
+    return combos_cost / 20 + num_sum_combos
 
 
 class Defect(core.Defect):
     """
-    ``doped`` ``Defect`` object.
+    ``doped`` |Defect| object, defining a defect by its (unrelaxed) bulk
+    site(s) in a given host structure (typically the primitive cell of the host
+    crystal).
+
+    This defines the defect type (i.e. what the defect is and where it sits in
+    the ideal bulk crystal), independent of charge state, supercell or any
+    calculation results -- a single ``Defect`` is shared by all charge states
+    of that defect, and can be shared by multiple |DefectEntry| objects from
+    different supercells, calculation settings, spin states, relaxed geometries
+    etc.
+
+    Note that for interstitials parsed/generated from `relaxed` calculations,
+    the defect ``site`` is the `relaxed` interstitial site, placed in the
+    (unrelaxed) host structure. ``Defect.site`` is used for site multiplicity
+    and bulk site point symmetry analyses.
+
+    The ``defect_structure`` attribute included with ``Defect`` objects from
+    ``pymatgen-analysis-defects`` (which places the 'defect' in a primitive
+    cell) is not used nor (directly) supported with ``doped``.
     """
 
     def __init__(
@@ -2061,23 +2364,24 @@ class Defect(core.Defect):
         **doped_kwargs,
     ):
         """
-        Subclass of ``pymatgen.analysis.defects.core.Defect`` with additional
+        Subclass of the ``pymatgen-analysis-defects``
+        :class:`~pymatgen.analysis.defects.core.Defect` class, with additional
         attributes and methods used by ``doped``.
 
         Args:
-            structure (Structure):
+            structure (|Structure|):
                 The structure in which to create the defect. Typically
                 the primitive structure of the host crystal for defect
                 generation, and/or the calculation supercell for defect
                 parsing.
-            site (PeriodicSite):
+            site (|PeriodicSite|):
                 The defect site in the structure.
             multiplicity (int):
                 The multiplicity of the defect in the structure.
             oxi_state (float, int or str):
                 The oxidation state of the defect. If not specified,
                 this will be determined automatically.
-            equivalent_sites (list[PeriodicSite]):
+            equivalent_sites (list[|PeriodicSite|]):
                 A list of equivalent sites for the defect in the structure.
             symprec (float):
                 Symmetry tolerance for identifying equivalent sites.
@@ -2116,15 +2420,15 @@ class Defect(core.Defect):
         else:
             self.oxi_state = oxi_state
 
-        self.conventional_structure: Structure | None = doped_kwargs.get("conventional_structure", None)
-        self.conv_cell_frac_coords: np.ndarray | None = doped_kwargs.get("conv_cell_frac_coords", None)
+        self.conventional_structure: Structure | None = doped_kwargs.get("conventional_structure")
+        self.conv_cell_frac_coords: np.ndarray | None = doped_kwargs.get("conv_cell_frac_coords")
         self.equiv_conv_cell_frac_coords: list[np.ndarray] = doped_kwargs.get(
             "equiv_conv_cell_frac_coords", []
         )
         self._BilbaoCS_conv_cell_vector_mapping: list[int] = doped_kwargs.get(
             "_BilbaoCS_conv_cell_vector_mapping", [0, 1, 2]
         )
-        self.wyckoff: str | None = doped_kwargs.get("wyckoff", None)
+        self.wyckoff: str | None = doped_kwargs.get("wyckoff")
 
     def _set_oxi_state(self):
         # only try guessing bulk oxi states if not already set:
@@ -2137,14 +2441,6 @@ class Defect(core.Defect):
                 self.structure, timeout_1=5, timeout_2=5, break_early_if_expensive=True
             ):
                 self.structure = struct_w_oxi
-                if self.defect_type != core.DefectType.Interstitial:
-                    self._defect_site = min(
-                        self.structure.get_sites_in_sphere(
-                            self.site.coords,
-                            0.5,
-                        ),
-                        key=lambda x: x[1],
-                    )
             else:
                 self.oxi_state = "Undetermined"
                 return
@@ -2159,31 +2455,32 @@ class Defect(core.Defect):
         **doped_kwargs,
     ) -> "Defect":
         """
-        Create a ``doped`` ``Defect`` from a ``pymatgen`` ``Defect`` object.
+        Create a ``doped`` |Defect| from a ``pymatgen-analysis-defects``
+        ``Defect`` object.
 
         Args:
             defect:
-                ``pymatgen`` ``Defect`` object.
+                ``pymatgen-analysis-defects`` ``Defect`` object.
             bulk_oxi_states:
                 Controls oxi-state guessing (later used for charge state
                 guessing). By default, oxidation states are taken from
                 ``doped_kwargs['oxi_state']`` if set, otherwise from
                 ``bulk_oxi_states`` which can be either a ``pymatgen``
-                ``Structure`` or ``Composition`` object, or a dict (of
+                |Structure| or |Composition| object, or a dict (of
                 ``{element: oxi_state}``), or otherwise guessed using the
                 ``doped`` methods.
                 If ``bulk_oxi_states`` is ``False``, then just uses the
-                already-set ``Defect`` ``oxi_state`` attribute (default = 0),
+                already-set |Defect| ``oxi_state`` attribute (default = 0),
                 with no more guessing.
                 If ``True``, re-guesses the oxidation state of the defect
-                (ignoring the ``pymatgen`` ``Defect``  ``oxi_state``
-                attribute).
+                (ignoring the ``pymatgen-analysis-defects`` ``Defect``
+                ``oxi_state`` attribute).
 
                 If the structure is mixed-valence, then ``bulk_oxi_states``
                 should be either a structure input or ``True`` (to re-guess).
 
                 Default behaviour in ``doped`` generation is to provide
-                ``bulk_oxi_states`` as an oxi-state decorated ``Structure``, to
+                ``bulk_oxi_states`` as an oxi-state decorated |Structure|, to
                 make defect setup more robust and efficient (particularly for
                 odd input structures, such as defect supercells etc). Oxidation
                 states are removed from structures in the ``pymatgen`` defect
@@ -2241,13 +2538,11 @@ class Defect(core.Defect):
                         defect.structure = bulk_oxi_states
 
                     else:
-                        from doped.utils.efficiency import StructureMatcher_scan_stol
-
                         mapping_to_defect = StructureMatcher_scan_stol(
                             defect.structure,
                             bulk_oxi_states,
                             func_name="get_mapping",
-                            comparator=SpeciesComparator(),
+                            primitive_cell=False,  # required for ``get_mapping``
                         )
                         if mapping_to_defect is None:
                             raise ValueError(
@@ -2307,7 +2602,7 @@ class Defect(core.Defect):
     def get_supercell_structure(
         self,
         sc_mat: np.ndarray | None = None,
-        target_frac_coords: np.ndarray[float] | list[float] | None = None,
+        target_frac_coords: np.ndarray | list[float] | None = None,
         return_sites: bool = False,
         min_image_distance: float = 10.0,  # same as current ``pymatgen`` default
         min_atoms: int = 50,  # different to current ``pymatgen`` default (80)
@@ -2348,7 +2643,7 @@ class Defect(core.Defect):
                 Dummy species to highlight the defect position (for visualizing
                 vacancies).
             min_image_distance (float):
-                Minimum image distance in Å of the generated supercell (i.e.
+                Minimum image distance in Å of the generated supercell (i.e.
                 minimum distance between periodic images of atoms/sites in the
                 lattice), if ``sc_mat`` is None.
                 (Default = 10.0)
@@ -2428,16 +2723,15 @@ class Defect(core.Defect):
                 ),
             )[0]
 
-        sc_defect = self.__class__(
-            structure=self.structure * sc_mat,
-            site=sc_site,
-            oxi_state=self.oxi_state,
-            multiplicity=1,  # so doesn't break for interstitials
-        )
-        sc_defect_struct = sc_defect.defect_structure
-        sc_defect_struct.remove_oxidation_states()
+        sc_defect_struct = defect_structure_from_sites(
+            self.structure * sc_mat,  # ``self.structure`` may be oxi-state-decorated
+            vacancy_sites=sc_site if isinstance(self, core.Vacancy) else None,
+            interstitial_sites=sc_site if isinstance(self, core.Interstitial) else None,
+            substitution_sites=sc_site if isinstance(self, core.Substitution) else None,
+        )  # TODO: Input parameters to be updated for defect complexes
 
-        # also remove oxidation states from sites:
+        # remove oxidation states from supercell structure and sites:
+        sc_defect_struct.remove_oxidation_states()
         for site in [sc_site, *equiv_sites]:
             remove_site_oxi_state(site)
 
@@ -2461,7 +2755,7 @@ class Defect(core.Defect):
 
     def as_dict(self):
         """
-        JSON-serializable dict representation of ``Defect``.
+        JSON-serializable dict representation of |Defect|.
 
         Needs to be redefined because attributes not explicitly specified in
         subclasses, which is required for monty functions.
@@ -2472,8 +2766,8 @@ class Defect(core.Defect):
 
     def to_json(self, filename: PathLike | None = None):
         """
-        Save the ``Defect`` object to a json file, which can be reloaded with
-        the `` Defect``.from_json()`` class method.
+        Save the |Defect| object to a json file, which can be reloaded with the
+        ``Defect.from_json()`` class method.
 
         Note that file extensions with ".gz" will be automatically compressed
         (recommended to save space)!
@@ -2481,26 +2775,26 @@ class Defect(core.Defect):
         Args:
             filename (PathLike):
                 Filename to save json file as. If None, the filename will
-                be set as "{Defect.name}.json.gz".
+                be set as ``{Defect.name}_Defect.json.gz``.
         """
         if filename is None:
-            filename = f"{self.name}.json.gz"
+            filename = f"{self.name}_Defect.json.gz"
 
         dumpfn(self, filename)
 
     @classmethod
     def from_json(cls, filename: str):
         """
-        Load a ``Defect`` object from a json(.gz) file.
+        Load a |Defect| object from a json(.gz) file.
 
         Note that ``.json.gz`` files can be loaded directly.
 
         Args:
             filename (PathLike):
-                Filename of json file to load ``Defect`` from.
+                Filename of json file to load |Defect| from.
 
         Returns:
-            ``Defect`` object
+            |Defect| object
         """
         return loadfn(filename)
 
@@ -2508,6 +2802,11 @@ class Defect(core.Defect):
         """
         Refactored version of ``pymatgen-analysis-defects``'s
         ``get_charge_states`` to not break when ``oxi_state`` is not set.
+
+        Note that this method is only retained for compatibility with the
+        ``pymatgen-analysis-defects`` API, and is not used for ``doped`` charge
+        state guessing (in |DefectsGenerator|), which instead uses the
+        probability-based :func:`~doped.generation.guess_defect_charge_states`.
         """
         if self.user_charges:
             return self.user_charges
@@ -2536,9 +2835,9 @@ class Defect(core.Defect):
 
     def get_multiplicity(
         self,
-        primitive_structure: Structure | None = None,
         symprec: float | None = None,
         dist_tol_factor: float = 1.0,
+        primitive_structure: Structure | None = None,
         **kwargs,
     ) -> int:
         """
@@ -2546,83 +2845,67 @@ class Defect(core.Defect):
         host structure (``self.structure``).
 
         This function determines all equivalent sites of ``self.site`` in
-        ``self.structure``, by first folding down to the primitive unit cell
-        (which may be the same as ``self.structure``) and getting all
-        equivalent primitive cell sites (which avoids issues with
-        periodicity-breaking supercells, and boosts efficiency), then
-        multiplying by ``len(self.structure)/len(primitive_structure)``, giving
-        the site multiplicity in ``self.structure``.
+        ``self.structure`` using ``get_all_equiv_sites``, which internally
+        folds down to the primitive unit cell (if smaller than
+        ``self.structure``) to generate the complete site orbit -- avoiding
+        issues with periodicity-breaking supercells (where direct supercell
+        symmetry analysis undercounts orbits) and boosting efficiency.
+
+        The determined site orbit is also used to populate
+        ``self.equivalent_sites``, if not already set.
 
         Args:
-            primitive_structure (Structure | None):
-                Structure to use for the primitive unit cell. Can be provided
-                to avoid recalculation of the primitive cell.
             symprec (float):
                 Symmetry precision to use for determining symmetry operations
                 and thus equivalent sites with ``spglib``. Default is ``None``,
                 which uses ``self.symprec`` (which is ``0.01`` by default,
                 matching the ``pymatgen`` default. You may want to adjust
                 for your system (e.g. if there are very slight octahedral
-                distortions etc.). If ``fixed_symprec_and_dist_tol_factor`` is
-                ``False`` (default), this value will be automatically adjusted
-                (up to 10x, down to 0.1x) until the identified equivalent sites
-                from ``spglib`` have consistent point group symmetries. Setting
-                ``verbose`` to ``True`` will print information on the trialled
-                ``symprec`` (and ``dist_tol_factor``) values.
+                distortions etc.).
             dist_tol_factor (float):
                 Distance tolerance for clustering generated sites (to ensure
                 they are truly distinct), as a multiplicative factor of
                 ``symprec``. Default is 1.0 (i.e. ``dist_tol = symprec``, in
-                Å). If ``fixed_symprec_and_dist_tol_factor`` is ``False``
-                (default), this value will also be automatically adjusted if
-                necessary (up to 10x, down to 0.1x)(after ``symprec``
-                adjustments) until the identified equivalent sites from
-                ``spglib`` have consistent point group symmetries. Setting
-                ``verbose`` to ``True`` will print information on the trialled
-                ``dist_tol_factor`` (and ``symprec``) values.
+                Å).
+            primitive_structure (|Structure| | None):
+                (Deprecated, to be removed in v4.1.) Unused; retained for
+                backwards compatibility. Primitive cell folding is now handled
+                internally in ``get_all_equiv_sites``.
             **kwargs:
                 Additional keyword arguments to pass to
-                ``get_all_equiv_sites``, such as
-                ``fixed_symprec_and_dist_tol_factor`` and ``verbose``.
+                ``get_all_equiv_sites``, such as ``fold_to_primitive``.
 
         Returns:
             int: The multiplicity of ``self.site`` in ``self.structure``.
         """
-        from doped.utils.symmetry import (
-            get_all_equiv_sites,
-            get_equiv_frac_coords_in_primitive,
-            get_primitive_structure,
-        )
+        if primitive_structure is not None:
+            warnings.warn(  # TODO: Remove ``primitive_structure`` in v4.1
+                "The ``primitive_structure`` parameter of ``Defect.get_multiplicity`` is deprecated "
+                "and will be removed in v4.1. Primitive cell folding is now handled internally in "
+                "``get_all_equiv_sites``.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+
+        from doped.utils.symmetry import get_all_equiv_sites
 
         assert isinstance(self.structure, Structure)
-        primitive_structure = primitive_structure or get_primitive_structure(
-            self.structure,
+        equiv_frac_coords = get_all_equiv_sites(  # folds to the primitive cell by default
+            self.site.frac_coords,  # (``fold_to_primitive=True``), giving the complete orbit even in
+            self.structure,  # periodicity-breaking cells
+            just_frac_coords=True,
             symprec=symprec or self.symprec,
+            dist_tol_factor=dist_tol_factor,
+            **kwargs,
         )
-        if primitive_structure != self.structure:
-            # accounts for potential periodicity breaking in Defect.structure (which may be a supercell):
-            with contextlib.suppress(Exception):
-                return len(
-                    get_equiv_frac_coords_in_primitive(
-                        self.site.frac_coords,
-                        primitive_structure,
-                        self.structure,
-                        symprec=symprec or self.symprec,
-                        dist_tol_factor=dist_tol_factor,
-                        **kwargs,
-                    )
-                ) * round(len(self.structure) / len(primitive_structure))
-
-        return len(
-            get_all_equiv_sites(
-                self.site.frac_coords,
-                self.structure,
-                just_frac_coords=True,
-                symprec=symprec or self.symprec,
-                dist_tol_factor=dist_tol_factor,
-                **kwargs,
-            )
-        )
+        # populate ``equivalent_sites`` if not set, for use in e.g. ``get_supercell_structure()``;
+        # attribute existence check as the parent ``__init__`` calls this method before setting it:
+        if hasattr(self, "equivalent_sites") and not self.equivalent_sites:
+            self.equivalent_sites: list[PeriodicSite] = [
+                PeriodicSite(self.site.species, frac_coords, self.structure.lattice, to_unit_cell=True)
+                for frac_coords in equiv_frac_coords
+            ]
+        return len(equiv_frac_coords)
 
     def __setattr__(self, name, value):
         """
@@ -2635,28 +2918,49 @@ class Defect(core.Defect):
         super().__setattr__(name, value)
         if name in ["site", "structure"]:
             # delete internal pre-computed attributes, so they are re-computed when needed:
-            for attr in ["_defect_site", "_volume", "_element_changes"]:
+            self.__dict__.pop("defect_site", None)  # invalidate ``defect_site`` cached_property
+            for attr in ["_volume", "_element_changes"]:
                 if hasattr(self, attr):
                     delattr(self, attr)
 
     def __eq__(self, other) -> bool:
         """
-        Determine whether two ``Defect`` objects are equal.
+        Determine whether two |Defect| objects are equal.
 
-        Redefined from the parent method to be more robust (too loose ``stol``
-        used in ``pymatgen-analysis-defects``) and much more efficient.
+        Redefined from the parent method to be more robust and much more
+        efficient; comparing defects based on the (1) defect type, (2) defect
+        name, (3) host material (``structure``) and (4) the defect ``site``/s
+        (if they are equivalent (to within ``self.symprec`` Å; 0.01 Å by
+        default) and correspond to the same element).
+
+        Structures and sites are compared in their canonical primitive cell
+        representations, so equivalent defects defined in differently-
+        oriented/-defined host cells (e.g. primitive vs supercell definitions,
+        or differently oxi-state-decorated hosts) are recognised as equal.
+
+        Uses the stricter (smaller) ``self.symprec`` of the two defects, so
+        equality is symmetric.
         """
         if not isinstance(other, type(self) | core.Defect):
-            raise TypeError("Can only compare `Defect`s with `Defect`s!")
+            return NotImplemented
 
-        if self.defect_type != other.defect_type:
+        if self is other:
+            return True
+
+        if self.name != other.name:
             return False
 
-        sm = StructureMatcher(stol=0.2, comparator=ElementComparator())
+        symprec = min(self.symprec, getattr(other, "symprec", self.symprec))
 
-        return sm.fit(self.defect_structure, other.defect_structure)
+        # cheap sufficient (but not necessary) check first: same host and (essentially) same site:
+        if self.structure == other.structure and self.site.distance(other.site) < symprec:
+            return True
 
-    @property
+        from doped.utils.symmetry import get_min_dist_between_equiv_sites
+
+        return get_min_dist_between_equiv_sites(self, other, symprec=symprec) < symprec
+
+    @cached_property
     def defect_site(self) -> PeriodicSite:
         """
         The defect site in the structure.
@@ -2664,21 +2968,21 @@ class Defect(core.Defect):
         Re-written from ``pymatgen-analysis-defects`` version to be far more
         efficient, when used in loops (e.g. for calculating defect
         concentrations as functions of chemical potentials, temperature etc.).
+
+        Cached for efficiency; the cache is invalidated (in ``__setattr__``)
+        whenever ``structure`` or ``site`` are changed.
         """
         if self.defect_type == core.DefectType.Interstitial:
             return self.site  # same as self.defect_site
 
         # else defect_site is the closest site in ``structure`` to the provided ``site``:
-        if not hasattr(self, "_defect_site"):
-            self._defect_site = min(
-                self.structure.get_sites_in_sphere(
-                    self.site.coords,
-                    0.5,
-                ),
-                key=lambda x: x[1],
-            )
-
-        return self._defect_site
+        return min(
+            self.structure.get_sites_in_sphere(
+                self.site.coords,
+                0.5,
+            ),
+            key=lambda x: x[1],
+        )
 
     @property
     def volume(self) -> float:
@@ -2715,9 +3019,13 @@ class Defect(core.Defect):
 
     def __hash__(self):
         """
-        Hash the ``Defect`` object, based on the defect name and site.
+        Hash the |Defect| object, based on the defect name.
+
+        Deliberately coarse: the name is the only attribute shared by *all*
+        equal defects (``__eq__`` matches symmetry-equivalent defects across
+        host cell settings).
         """
-        return hash((self.name, *tuple(np.round(self.site.frac_coords, 3))))
+        return hash(self.name)
 
 
 def remove_site_oxi_state(site: PeriodicSite):
@@ -2728,7 +3036,7 @@ def remove_site_oxi_state(site: PeriodicSite):
     but applied to an individual site.
 
     Args:
-        site (PeriodicSite):
+        site (|PeriodicSite|):
             The site to remove oxidation states from.
     """
     new_sp: dict[Element, float] = collections.defaultdict(float)
@@ -2738,35 +3046,120 @@ def remove_site_oxi_state(site: PeriodicSite):
     site.species = Composition(new_sp)
 
 
+def defect_structure_from_sites(
+    bulk_supercell: Structure,
+    vacancy_sites: Iterable[PeriodicSite] | PeriodicSite | None = None,
+    interstitial_sites: Iterable[PeriodicSite] | PeriodicSite | None = None,
+    substitution_sites: Iterable[PeriodicSite] | PeriodicSite | None = None,
+) -> Structure:
+    """
+    Generate a defect structure (single defect or defect complex), given the
+    bulk supercell and the site(s) of the defect(s) to create.
+
+    The coordinates of the input defect sites should correspond to the input
+    ``bulk_supercell``. For vacancies/substitutions, the closest site in the
+    bulk supercell to the supplied site(s) will be removed (and replaced with
+    the input ``substitution_sites`` for substitutions).
+
+    Args:
+        bulk_supercell (Structure):
+            The bulk supercell structure in which to generate the defect(s).
+        vacancy_sites (Iterable[PeriodicSite] | PeriodicSite | None):
+            The site(s) of vacancies to include in the defect structure.
+            Default is None.
+        interstitial_sites (Iterable[PeriodicSite] | PeriodicSite | None):
+            The site(s) of interstitials to include in the defect structure.
+            Default is None.
+        substitution_sites (Iterable[PeriodicSite] | PeriodicSite | None):
+            The site(s) of substitutions to include in the defect structure.
+            Default is None.
+
+    Returns:
+        Structure: The defect supercell structure.
+    """
+    from doped.utils.symmetry import get_distance_matrix
+
+    defect_dict = {
+        "vacancy_sites": vacancy_sites or [],
+        "interstitial_sites": interstitial_sites or [],
+        "substitution_sites": substitution_sites or [],
+    }
+    for key, value in list(defect_dict.items()):
+        if isinstance(value, PeriodicSite):
+            defect_dict[key] = [value]  # convert to Iterable
+
+        if defect_dict[key] and (
+            not isinstance(defect_dict[key], Iterable)
+            or not isinstance(next(iter(defect_dict[key])), PeriodicSite)
+        ):
+            raise TypeError(
+                f"Defect sites input arguments must be a list, set, or tuple of defect sites. Got "
+                f"{type(defect_dict[key])} for {key}."
+            )
+
+    # check no sites are the same:
+    frac_coords = [site.frac_coords for sites in defect_dict.values() for site in sites]
+    # ``.copy()`` as the cached distance matrix is shared (read-only) and we mutate it (fill diag) below:
+    distance_matrix = get_distance_matrix(frac_coords, bulk_supercell.lattice).copy()
+    np.fill_diagonal(distance_matrix, np.inf)  # set diagonal to np.inf to ignore self-distances of 0
+    if np.min(distance_matrix) < 0.1:
+        warnings.warn(
+            "Some input defect sites are less than 0.1 Å from each other, indicating they may be the same "
+            "site, which will prevent complex defect generation!"
+        )
+
+    defect_struct = bulk_supercell.copy()
+
+    # matching ``pymatgen-analysis-defect`` ``get_supercell_structure()`` site placement:
+    for site in defect_dict["vacancy_sites"]:
+        vac_site = get_matching_site(site, bulk_supercell)
+        defect_struct.remove(vac_site)
+
+    for site in defect_dict["interstitial_sites"]:
+        defect_struct.insert(
+            0,
+            species=site.specie,
+            coords=site.frac_coords,
+        )
+
+    for site in defect_dict["substitution_sites"]:
+        bulk_site_idx = defect_struct.index(get_matching_site(site, bulk_supercell, anonymous=True))
+        defect_struct.remove_sites([bulk_site_idx])
+        defect_struct.insert(bulk_site_idx, species=site.specie, coords=site.frac_coords)
+
+    return defect_struct
+
+
 def doped_defect_from_pmg_defect(
     defect: core.Defect, bulk_oxi_states: Structure | Composition | dict | bool = False, **doped_kwargs
 ):
     """
-    Create the corresponding ``doped`` ``Defect`` (``Vacancy``,
-    ``Interstitial``, ``Substitution``) from an input ``pymatgen`` ``Defect``
+    Create the corresponding ``doped`` |Defect| (``Vacancy``, ``Interstitial``,
+    ``Substitution``) from an input ``pymatgen-analysis-defects`` ``Defect``
     object.
 
     Args:
         defect:
-            ``pymatgen`` ``Defect`` object.
+            ``pymatgen-analysis-defects`` ``Defect`` object.
         bulk_oxi_states:
             Controls oxi-state guessing (later used for charge state guessing).
             By default, oxidation states are taken from
             ``doped_kwargs['oxi_state']`` if set, otherwise from
             ``bulk_oxi_states`` which can be either a ``pymatgen``
-            ``Structure`` or ``Composition`` object, or a dict (of
+            |Structure| or |Composition| object, or a dict (of
             ``{element: oxi_state}``), or otherwise guessed using the ``doped``
             methods.
             If ``bulk_oxi_states`` is ``False``, then just uses the already-set
-            ``Defect`` ``oxi_state`` attribute (default = 0), with no more
+            |Defect| ``oxi_state`` attribute (default = 0), with no more
             guessing. If ``True``, re-guesses the oxidation state of the defect
-            (ignoring the ``pymatgen`` ``Defect``  ``oxi_state``  attribute).
+            (ignoring the ``pymatgen-analysis-defects`` ``Defect``
+            ``oxi_state`` attribute).
 
             If the structure is mixed-valence, then ``bulk_oxi_states``
             should be either a structure input or ``True`` (to re-guess).
 
             Default behaviour in ``doped`` generation is to provide
-            ``bulk_oxi_states`` as an oxi-state decorated ``Structure``, to
+            ``bulk_oxi_states`` as an oxi-state decorated |Structure|, to
             make defect setup more robust and efficient (particularly for odd
             input structures, such as defect supercells etc.). Oxidation states
             are removed from structures in the ``pymatgen`` defect generation
@@ -2794,7 +3187,8 @@ def doped_defect_from_pmg_defect(
 class Vacancy(Defect, core.Vacancy):
     def __init__(self, *args, **kwargs):
         """
-        Subclass of ``pymatgen.analysis.defects.core.Vacancy`` with additional
+        Subclass of the ``pymatgen-analysis-defects``
+        :class:`~pymatgen.analysis.defects.core.Vacancy` class, with additional
         attributes and methods used by ``doped``.
         """
         super().__init__(*args, **kwargs)
@@ -2806,11 +3200,20 @@ class Vacancy(Defect, core.Vacancy):
         frac_coords_string = ",".join(f"{x:.3f}" for x in self.site.frac_coords)
         return f"{self.name} vacancy defect at site [{frac_coords_string}] in structure"
 
+    @property
+    def name(self) -> str:
+        """
+        Name of the defect (e.g. ``v_Cd``), with named isotopes labelled as
+        such (e.g. ``v_D`` rather than ``v_H`` for deuterium).
+        """
+        return f"v_{core.get_element(self.defect_site.specie).name}"  # not symbol ("H" for D/T)
+
 
 class Substitution(Defect, core.Substitution):
     def __init__(self, *args, **kwargs):
         """
-        Subclass of ``pymatgen.analysis.defects.core.Substitution`` with
+        Subclass of the ``pymatgen-analysis-defects``
+        :class:`~pymatgen.analysis.defects.core.Substitution` class, with
         additional attributes and methods used by ``doped``.
         """
         super().__init__(*args, **kwargs)
@@ -2822,28 +3225,36 @@ class Substitution(Defect, core.Substitution):
         frac_coords_string = ",".join(f"{x:.3f}" for x in self.site.frac_coords)
         return f"{self.name} substitution defect at site [{frac_coords_string}] in structure"
 
+    @property
+    def name(self) -> str:
+        """
+        Name of the defect (e.g. ``Te_Cd``), with named isotopes labelled as
+        such (e.g. ``D_Si`` rather than ``H_Si`` for deuterium).
+        """
+        return (
+            f"{core.get_element(self.site.specie).name}_{core.get_element(self.defect_site.specie).name}"
+        )
+
 
 class Interstitial(Defect, core.Interstitial):
     def __init__(self, *args, **kwargs):
         """
-        Subclass of ``pymatgen.analysis.defects.core.Interstitial`` with
+        Subclass of the ``pymatgen-analysis-defects``
+        :class:`~pymatgen.analysis.defects.core.Interstitial` class, with
         additional attributes and methods used by ``doped``.
 
         If ``multiplicity`` is not set in ``kwargs``, then it will be
         automatically calculated using ``get_multiplicity``. Keyword arguments
         for ``get_multiplicity``, such as ``symprec`` (-> ``self.symprec``),
-        ``dist_tol_factor``, ``fixed_symprec_and_dist_tol_factor`` and
-        ``verbose`` can also be passed in ``kwargs``.
+        ``dist_tol_factor`` can also be passed in ``kwargs``.
         """
-        calc_multiplicity = "multiplicity" not in kwargs
-        kwargs.setdefault("multiplicity", 1)  # will break for Interstitials if not set
+        if calc_multiplicity := "multiplicity" not in kwargs and len(args) < 3:  # kwarg or 3rd positional
+            kwargs["multiplicity"] = 1  # placeholder; ``pymatgen`` breaks for Interstitials if not set
         multiplicity_kwargs = {
-            k: kwargs.pop(k)
-            for k in ["dist_tol_factor", "fixed_symprec_and_dist_tol_factor", "verbose"]
-            if k in kwargs
+            k: kwargs.pop(k) for k in ["dist_tol_factor"] if k in kwargs
         }  # symprec set as self.symprec and used by default in ``get_multiplicity``
         super().__init__(*args, **kwargs)
-        if calc_multiplicity:
+        if calc_multiplicity:  # efficient ``doped`` auto multiplicity determination
             self.multiplicity = self.get_multiplicity(**multiplicity_kwargs)
 
     def __repr__(self) -> str:
@@ -2852,3 +3263,11 @@ class Interstitial(Defect, core.Interstitial):
         """
         frac_coords_string = ",".join(f"{x:.3f}" for x in self.site.frac_coords)
         return f"{self.name} interstitial defect at site [{frac_coords_string}] in structure"
+
+    @property
+    def name(self) -> str:
+        """
+        Name of the defect (e.g. ``Cd_i``), with named isotopes labelled as
+        such (e.g. ``D_i`` rather than ``H_i`` for deuterium).
+        """
+        return f"{core.get_element(self.site.specie).name}_i"

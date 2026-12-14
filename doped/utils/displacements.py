@@ -2,9 +2,10 @@
 Code to analyse site displacements around defects.
 """
 
-import os
 import warnings
+from collections.abc import Callable, Sequence
 from copy import deepcopy
+from typing import Any
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -13,20 +14,19 @@ import pandas as pd
 from pymatgen.util.coord import pbc_shortest_vectors
 from pymatgen.util.typing import PathLike
 
-from doped.core import DefectEntry
-from doped.generation import _get_element_list
-from doped.utils.parsing import (
+from doped.core import (
+    DefectEntry,
     _get_bulk_supercell,
     _get_defect_supercell,
     _get_defect_supercell_frac_coords,
-    _get_defect_supercell_site,
-    get_matching_site,
-    get_site_mapping_indices,
 )
-from doped.utils.symmetry import _round_floats
+from doped.generation import _get_element_list
+from doped.utils.mappings import get_matching_site, get_site_mappings
+from doped.utils.plotting import doped_plot_style
+from doped.utils.symmetry import _round_floats, remove_translation_drift
 
 try:
-    import plotly.express as px
+    import plotly.colors as pc
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
@@ -37,8 +37,8 @@ except ImportError:
 
 def calc_site_displacements(
     defect_entry: DefectEntry,
+    relative_to_defect: bool = True,
     relaxed_distances: bool = False,
-    relative_to_defect: bool = False,
     vector_to_project_on: list | None = None,
     threshold: float = 2.0,
 ) -> pd.DataFrame:
@@ -47,31 +47,32 @@ def calc_site_displacements(
     bulk supercell, and returns a ``DataFrame`` of site displacement info.
 
     The signed displacements are stored in the calculation_metadata of the
-    ``DefectEntry`` object under the ``"site_displacements"`` key.
+    |DefectEntry| object under the ``"site_displacements"`` key.
 
     Args:
-        defect_entry (DefectEntry):
-            ``DefectEntry`` object.
+        defect_entry (|DefectEntry|):
+            |DefectEntry| object.
+        relative_to_defect (bool):
+            Whether to calculate the signed displacements along the line from
+            the (relaxed) defect site to that atom. Negative values indicate
+            the atom moves towards the defect (compressive strain), positive
+            values indicate the atom moves away from the defect. The relative
+            displacements are stored in the ``Displacement wrt defect`` key of
+            the returned dictionary. Defaults to ``True``.
         relaxed_distances (bool):
             Whether to use the atomic positions in the `relaxed` defect
             supercell for ``'Distance to defect'``,
             ``'Vector to site from defect'`` and ``'Displacement wrt defect'``
             values (``True``), or unrelaxed positions (i.e. the bulk structure
             positions)(``False``). Defaults to ``False``.
-        relative_to_defect (bool):
-            Whether to calculate the signed displacements along the line from
-            the (relaxed) defect site to that atom. Negative values indicate
-            the atom moves towards the defect (compressive strain), positive
-            values indicate the atom moves away from the defect. Defaults to
-            ``False``. If ``True``, the relative displacements are stored in
-            the ``Displacement wrt defect`` key of the returned dictionary.
         vector_to_project_on (list):
             Direction to project the site displacements along (e.g. [0, 0, 1]).
-            Defaults to ``None`` (displacements are given as vectors in
-            Cartesian space).
+            If given, also calculates (absolute) displacements perpendicular to
+            the projection vector. Defaults to ``None`` (displacements are
+            given as vectors in Cartesian space).
         threshold (float):
             If the distance between a pair of matched sites is larger than
-            this, then a warning will be thrown. Default is 2.0 Å.
+            this, then a warning will be thrown. Default is 2.0 Å.
 
     Returns:
         ``pandas`` ``DataFrame`` with site displacements (compared to pristine
@@ -81,7 +82,7 @@ def calc_site_displacements(
     defect_site = defect_sc_with_site[defect_site_index]
 
     # Map sites in defect supercell to bulk supercell:
-    mappings = get_site_mapping_indices(defect_sc_with_site, bulk_sc, threshold=threshold)
+    mappings = get_site_mappings(defect_sc_with_site, bulk_sc, threshold=threshold)
     mappings_dict = {i[1]: i[2] for i in mappings}  # {defect_sc_index: bulk_sc_index}
 
     disp_dict: dict[str, list] = {  # mapping defect site index (in defect sc) to displacement
@@ -96,7 +97,7 @@ def calc_site_displacements(
         disp_dict["Displacement wrt defect"] = []
     if vector_to_project_on is not None:
         disp_dict["Displacement projected along vector"] = []
-        disp_dict["Displacement perpendicular to vector"] = []
+        disp_dict["Absolute displacement perpendicular to vector"] = []
 
     for i, site in enumerate(defect_sc_with_site):  # Loop over sites in defect sc
         bulk_sc_index = mappings_dict[i]  # Map to bulk sc
@@ -135,11 +136,11 @@ def calc_site_displacements(
                     raise ValueError(
                         "Norm of vector to project on is zero! Choose a non-zero vector to project on."
                     )
-                proj = np.dot(disp, vector_to_project_on / norm)
+                proj = np.dot(disp, np.asarray(vector_to_project_on) / norm)
                 angle = np.arccos(proj / np.linalg.norm(disp))
                 rejection = np.linalg.norm(disp) * np.sin(angle)
                 disp_dict["Displacement projected along vector"].append(proj)
-                disp_dict["Displacement perpendicular to vector"].append(rejection)
+                disp_dict["Absolute displacement perpendicular to vector"].append(rejection)
 
     # sort each list in disp dict by index of species in bulk element list, then by distance to defect:
     element_list = _get_element_list(defect_entry)
@@ -182,11 +183,13 @@ def calc_site_displacements(
 
 def plot_site_displacements(
     defect_entry: DefectEntry,
+    relative_to_defect: bool = True,
     separated_by_direction: bool = False,
     relaxed_distances: bool = False,
-    relative_to_defect: bool = False,
     vector_to_project_on: list | None = None,
     use_plotly: bool = False,
+    ax: mpl.axes.Axes | Sequence[mpl.axes.Axes] | None = None,
+    fig: go.Figure | None = None,
     style_file: PathLike | None = None,
 ):
     """
@@ -195,37 +198,76 @@ def plot_site_displacements(
     Set ``use_plotly = True`` to get an interactive ``plotly`` plot, useful for
     analysis!
 
+    The plot mode depends on the combination of options:
+
+    - ``relative_to_defect=True`` (default): Single-panel signed displacement
+      along the defect -> atom direction (negative = towards defect).
+
+    - ``relative_to_defect=False``: Single-panel absolute displacement vs.
+      distance to defect.
+
+    - ``vector_to_project_on=[x,y,z]``: 2-panel plot showing displacement
+      parallel and (absolute displacement) perpendicular to the given vector.
+
+    - ``separated_by_direction=True``: 3-panel plot showing the ``x``, ``y``,
+      ``z`` displacement components separately.
+
+    ``separated_by_direction`` and ``vector_to_project_on`` are mutually
+    exclusive, and if either is set then ``relative_to_defect`` is set to
+    ``False``.
+
     Args:
-        defect_entry (DefectEntry): ``DefectEntry`` object.
+        defect_entry (|DefectEntry|): |DefectEntry| object.
+        relative_to_defect (bool):
+            Whether to plot the signed displacements along the line from the
+            (relaxed) defect site to that atom. Negative values indicate the
+            atom moves towards the defect (compressive strain), positive values
+            indicate the atom moves away from the defect (tensile strain).
+            Default is ``True``.
         separated_by_direction (bool):
-            Whether to plot site displacements separated by direction
-            (x, y, z). Default is ``False``.
+            Whether to plot site displacements separated into ``x``, ``y``,
+            ``z`` components (3-panel figure). Default is ``False``.
         relaxed_distances (bool):
             Whether to use the atomic positions in the `relaxed` defect
             supercell for ``'Distance to defect'``,
             ``'Vector to site from defect'`` and ``'Displacement wrt defect'``
             values (``True``), or unrelaxed positions (i.e. the bulk structure
             positions)(``False``). Defaults to ``False``.
-        relative_to_defect (bool):
-            Whether to plot the signed displacements along the line from the
-            (relaxed) defect site to that atom. Negative values indicate the
-            atom moves towards the defect (compressive strain), positive values
-            indicate the atom moves away from the defect (tensile strain).
-            Default is ``False``.
-        vector_to_project_on (bool):
-            Direction to project the site displacements along (e.g. [0, 0, 1]).
-            Defaults to ``None`` (e.g. the displacements are calculated in the
-            cartesian basis x, y, z).
+        vector_to_project_on (list):
+            Direction to project the site displacements along
+            (e.g. ``[0, 0, 1]``). Produces a 2-panel figure showing
+            displacement parallel and (absolute displacement) perpendicular to
+            the given vector. Defaults to ``None`` (i.e. don't project
+            displacements).
         use_plotly (bool):
-            Whether to use ``plotly`` for plotting. Default is ``False``.
-            Set to ``True`` to get an interactive plot.
+            Whether to use ``plotly`` for plotting. Default is ``False`` (i.e.
+            use ``matplotlib`` for plotting). Set to ``True`` to get an
+            interactive plot.
+        ax (matplotlib.axes.Axes or sequence of matplotlib.axes.Axes):
+            Optional ``matplotlib`` ``Axes`` to plot on. If ``None``, a new
+            figure and axes are created. For single-panel modes (default),
+            provide a single ``Axes``. For multi-panel modes, provide a
+            matching sequence of ``Axes``: 2 axes for ``vector_to_project_on``,
+            3 axes for ``separated_by_direction``. A ``ValueError`` is raised
+            if the wrong number of axes is supplied. Only used with
+            ``use_plotly=False``. Default is ``None``.
+        fig (plotly.graph_objects.Figure):
+            Optional ``plotly`` ``Figure`` to add traces to. If ``None``, a
+            new figure is created (including the required subplot layout and
+            titles for multi-panel modes). When supplying an existing figure
+            for multi-panel modes, it must already have the correct number of
+            subplots configured (2 for ``vector_to_project_on``, 3 for
+            ``separated_by_direction``). Only used w/``use_plotly=True``.
+            Default is ``None``.
         style_file (PathLike):
-            Path to ``matplotlib`` style file. if not set, will use the
-            ``doped`` default displacements style.
+            Path to a ``matplotlib`` style file. If not set, uses the ``doped``
+            default displacement plotting style.
 
     Returns:
         ``plotly`` or ``matplotlib`` ``Figure``.
     """
+    # Note: Remember to update docstring/function signature in DefectEntry.plot_site_displacements if
+    # updating here!
 
     def _mpl_plot_total_disp(
         disp_type_key,
@@ -234,6 +276,7 @@ def plot_site_displacements(
         color_dict,
         styled_fig_size,
         styled_font_size,
+        ax=None,
     ):
         """
         Function to plot absolute/total displacement.
@@ -244,7 +287,11 @@ def plot_site_displacements(
         or the displacement projected along a specified direction
         (``disp_type_key="Displacement projected along vector"``).
         """
-        fig, ax = plt.subplots(figsize=(styled_fig_size[0], styled_fig_size[1]))
+        if ax is not None:
+            _fig = ax.get_figure()
+        else:
+            _fig, ax = plt.subplots(figsize=(styled_fig_size[0], styled_fig_size[1]))
+
         y_data = disp_df[disp_type_key]
         ax.scatter(
             disp_df["Distance to defect"],
@@ -261,50 +308,75 @@ def plot_site_displacements(
         if disp_type_key in ("Displacement wrt defect", "Displacement projected along vector"):
             # Add horizontal line at 0
             ax.axhline(0, color="grey", alpha=0.3, linestyle="--")
-        return fig
+        return _fig
 
     def _plotly_plot_total_disp(
         disp_type_key,
         ylabel,
         disp_df,
+        fig=None,
+        row=None,
+        col=None,
+        hover_ylabel="Absolute displacement",
+        showlegend=None,
     ):
+        _fig = fig if fig is not None else go.Figure()
+        _hovertemplate = (
+            f"Distance to defect: %{{x:.2f}} Å<br>"
+            f"{hover_ylabel}: %{{y:.2f}} Å<br>"
+            "Species: %{z}<extra></extra>"
+        )
         y_data = disp_df[disp_type_key]
-        fig = px.scatter(
-            x=disp_df["Distance to defect"],
-            y=y_data,
-            hover_data={
-                "Distance to defect": disp_df["Distance to defect"],
-                "Absolute displacement": y_data,
-                "Species_with_index": [
-                    f"{species} ({disp_df['Index (defect supercell)'][i]})"
-                    for i, species in enumerate(disp_df["Species"])
-                ],
-            },
-            color=disp_df["Species"],
-            # trendline="ols"
-        )
-        # Round x and y in hover data
-        fig.update_traces(
-            hovertemplate=hovertemplate.replace("{x", "{customdata[0]")
-            .replace("{y", "{customdata[1]")
-            .replace("{z", "{customdata[2]")
-        )
-        # Add axis labels
-        fig.update_layout(xaxis_title="Distance to defect (\u212B)", yaxis_title=f"{ylabel} (\u212B)")
-        return fig
+        unique_species = list(dict.fromkeys(disp_df["Species"]))  # preserve insertion order
+        color_dict = dict(zip(unique_species, pc.qualitative.Plotly[: len(unique_species)], strict=False))
+        species_with_index = [
+            f"{species} ({disp_df['Index (defect supercell)'][i]})"
+            for i, species in enumerate(disp_df["Species"])
+        ]
+        add_trace_kwargs = {} if row is None else {"row": row, "col": col}
+        for species in unique_species:
+            mask = disp_df["Species"] == species
+            _fig.add_trace(
+                go.Scatter(
+                    x=disp_df.loc[mask, "Distance to defect"],
+                    y=y_data[mask],
+                    mode="markers",
+                    marker={"color": color_dict[species], "opacity": 0.8},
+                    name=species,
+                    customdata=np.column_stack(
+                        [
+                            disp_df.loc[mask, "Distance to defect"].to_numpy(),
+                            y_data[mask].to_numpy(),
+                            [species_with_index[i] for i, m in enumerate(mask) if m],
+                        ]
+                    ),
+                    hovertemplate=_hovertemplate.replace("{x", "{customdata[0]")
+                    .replace("{y", "{customdata[1]")
+                    .replace("{z", "{customdata[2]"),
+                    legendgroup=species,
+                    showlegend=showlegend,
+                ),
+                **add_trace_kwargs,
+            )
+        layout_updates = {
+            "xaxis_title": "Distance to defect (Å)",
+            "yaxis_title": ylabel,
+        }
+        # Also update additional subplot axes when present (e.g. 1x2 or 1x3 layouts)
+        for axis_num in (2, 3):
+            if f"xaxis{axis_num}" in _fig.layout:
+                layout_updates[f"xaxis{axis_num}_title"] = "Distance to defect (Å)"
+        _fig.update_layout(**layout_updates)
+        return _fig
 
     # Check user didn't set both relative_to_defect and vector_to_project_on
-    if (
-        separated_by_direction
-        and (relative_to_defect or vector_to_project_on is not None)
-        or (relative_to_defect and vector_to_project_on is not None)
-    ):
+    if separated_by_direction and vector_to_project_on is not None:
         raise ValueError(
-            "Cannot separate by direction and also plot relative displacements or displacements "
-            "projected along a vector. Please only set one of these three options (e.g. to plot "
-            "displacements relative to defect, rerun with relative_to_defect=True, "
-            "separated_by_direction=False and vector_to_project_on=None)"
+            "Cannot separate by direction (``separated_by_direction=True``) and also plot displacements "
+            "projected along a vector (``vector_to_project_on=[x,y,z]``). "
         )
+    if relative_to_defect and (separated_by_direction or vector_to_project_on is not None):
+        relative_to_defect = False
 
     disp_df = calc_site_displacements(
         defect_entry=defect_entry,
@@ -316,78 +388,100 @@ def plot_site_displacements(
         warnings.warn("Plotly not installed, using matplotlib instead")
         use_plotly = False
     if use_plotly:
-        hovertemplate = "Distance to defect: %{x:.2f}<br>Absolute displacement: %{y:.2f}<br>Species: %{z}"
         if relative_to_defect:
             fig = _plotly_plot_total_disp(
                 disp_type_key="Displacement wrt defect",
-                ylabel="Displacement wrt defect",  # Angstrom symbol added in function
+                ylabel="Displacement wrt defect (Å)",
                 disp_df=disp_df,
+                fig=fig,
             )
         elif vector_to_project_on:
+            if fig is None:
+                fig = make_subplots(
+                    rows=1,
+                    cols=2,
+                    subplot_titles=(
+                        f"Parallel {tuple(vector_to_project_on)}",
+                        f"|Perpendicular {tuple(vector_to_project_on)}|",
+                    ),
+                    shared_xaxes=True,
+                    shared_yaxes=True,
+                )
             fig = _plotly_plot_total_disp(
                 disp_type_key="Displacement projected along vector",
-                ylabel=f"Disp. along vector {tuple(vector_to_project_on)}",
+                ylabel="Displacement (Å)",
                 disp_df=disp_df,
+                fig=fig,
+                row=1,
+                col=1,
+                hover_ylabel="Parallel displacement",
             )
+            fig = _plotly_plot_total_disp(
+                disp_type_key="Absolute displacement perpendicular to vector",
+                ylabel="Displacement (Å)",
+                disp_df=disp_df,
+                fig=fig,
+                row=1,
+                col=2,
+                hover_ylabel="|Perpendicular displacement|",
+                showlegend=False,  # don't duplicate legend
+            )
+            fig.update_layout(xaxis_title="Distance to defect (Å)", yaxis_title="Displacement (Å)")
+
         elif not separated_by_direction:  # total displacement
             fig = _plotly_plot_total_disp(
                 disp_type_key="Displacement",
-                ylabel="Absolute displacement",
+                ylabel="Absolute displacement (Å)",
                 disp_df=disp_df,
+                fig=fig,
             )
-        else:  # separated by direction
-            fig = make_subplots(
-                rows=1, cols=3, subplot_titles=("x", "y", "z"), shared_xaxes=True, shared_yaxes=True
+
+        else:  # separated by direction; Add x,y,z columns for _plotly_plot_total_disp
+            signed = True  # could make this an option if demand for it, but for the (expected) rare use
+            # case the user can do this manually easily
+            left_paren = "(" if signed else "|"
+            right_paren = ")" if signed else "|"
+            disp_df = disp_df.assign(
+                **{
+                    f"Displacement {left_paren}{direction}{right_paren}": [
+                        v[index] if signed else abs(v[index]) for v in disp_df["Displacement vector"]
+                    ]
+                    for index, direction in enumerate(["x", "y", "z"])
+                }
             )
-            unique_species = list(set(disp_df["Species"]))
-            color_dict = dict(
-                zip(unique_species, px.colors.qualitative.Plotly[: len(unique_species)], strict=False)
-            )
-            for dir_index, _direction in enumerate(["x", "y", "z"]):
-                fig.add_trace(
-                    go.Scatter(
-                        x=disp_df["Distance to defect"],
-                        y=[abs(i[dir_index]) for i in disp_df["Displacement vector"]],
-                        hovertemplate=hovertemplate.replace("{z", "{text"),
-                        text=[
-                            f"{species} ({disp_df['Index (defect supercell)'][i]})"
-                            for i, species in enumerate(disp_df["Species"])
-                        ],
-                        marker={"color": disp_df["Species"].map(color_dict)},
-                        mode="markers",
-                        showlegend=False,
-                    ),  # Only scatter plot, no line
-                    row=1,
-                    col=dir_index + 1,
+            titles = ("x", "y", "z")
+            if fig is None:
+                fig = make_subplots(
+                    rows=1,
+                    cols=3,
+                    subplot_titles=titles,
+                    shared_xaxes=True,
+                    shared_yaxes=True,
                 )
-            # Add legend for color used for each species
-            for specie, color in color_dict.items():
-                fig.add_trace(
-                    go.Scatter(
-                        x=[None],
-                        y=[None],
-                        mode="markers",
-                        marker={"color": color},
-                        showlegend=True,
-                        legendgroup="1",
-                        name=specie,
-                    ),
+            for col_index, (disp_key, direction) in enumerate(
+                [
+                    (f"Displacement {left_paren}x{right_paren}", "x"),
+                    (f"Displacement {left_paren}y{right_paren}", "y"),
+                    (f"Displacement {left_paren}z{right_paren}", "z"),
+                ]
+            ):
+                fig = _plotly_plot_total_disp(
+                    disp_type_key=disp_key,
+                    ylabel="Displacement (Å)" if signed else "Absolute displacement (Å)",
+                    disp_df=disp_df,
+                    fig=fig,
                     row=1,
-                    col=1,
+                    col=col_index + 1,
+                    hover_ylabel=f"|{direction}| displacement",
+                    showlegend=(col_index == 0),
                 )
-            # Add axis labels
-            fig.update_layout(
-                xaxis_title="Distance to defect (\u212B)", yaxis_title="Absolute displacement (\u212B)"
-            )
     else:
         element_list = _get_element_list(defect_entry)
 
-        style_file = style_file or f"{os.path.dirname(__file__)}/displacement.mplstyle"
-        plt.style.use(style_file)  # enforce style, as style.context currently doesn't work with jupyter
-        with plt.style.context(style_file):
+        with doped_plot_style(style_file, style="displacement"):
             # Color by species
             unique_species = list(set(disp_df["Species"]))
-            unique_species.sort(key=lambda x: element_list.index(x))
+            unique_species.sort(key=element_list.index)
             colors = plt.rcParams["axes.prop_cycle"].by_key()["color"] or list(
                 dict(mpl.colors.BASE_COLORS, **mpl.colors.CSS4_COLORS).keys()
             )
@@ -404,6 +498,7 @@ def plot_site_displacements(
                     color_dict=color_dict,
                     styled_fig_size=styled_fig_size,
                     styled_font_size=styled_font_size,
+                    ax=ax,
                 )
             if not (vector_to_project_on or separated_by_direction):
                 return _mpl_plot_total_disp(
@@ -413,60 +508,157 @@ def plot_site_displacements(
                     color_dict=color_dict,
                     styled_fig_size=styled_fig_size,
                     styled_font_size=styled_font_size,
+                    ax=ax,
                 )
+            axes: Sequence[mpl.axes.Axes]
             if vector_to_project_on:
-                fig, ax = plt.subplots(
-                    1,
-                    2,
-                    sharey=True,
-                    sharex=True,
-                    figsize=(1.5 * styled_fig_size[0], 0.6 * styled_fig_size[1]),  # (9.5, 4),
-                )
+                if ax is not None:
+                    axes = [ax] if isinstance(ax, mpl.axes.Axes) else list(ax)
+                    if len(axes) != 2:
+                        raise ValueError(
+                            f"For ``vector_to_project_on`` plots, ``ax`` must be a sequence of 2 "
+                            f"``Axes``, but got {len(axes)}."
+                        )
+                    fig = axes[0].get_figure()
+                else:
+                    fig, axes = plt.subplots(
+                        1,
+                        2,
+                        sharey=True,
+                        sharex=True,
+                        figsize=(1.5 * styled_fig_size[0], 0.6 * styled_fig_size[1]),  # (9.5, 4),
+                    )
                 for index, i, title in zip(
                     [0, 1],
-                    ["Displacement projected along vector", "Displacement perpendicular to vector"],
+                    [
+                        "Displacement projected along vector",
+                        "Absolute displacement perpendicular to vector",
+                    ],
                     [
                         f"Parallel {tuple(vector_to_project_on)}",
-                        f"Perpendicular {tuple(vector_to_project_on)}",
+                        f"|Perpendicular {tuple(vector_to_project_on)}|",
                     ],
                     strict=False,
                 ):
-                    ax[index].scatter(
+                    axes[index].scatter(
                         disp_df["Distance to defect"],
                         disp_df[i],
                         c=disp_df["Species"].map(color_dict),
                         alpha=0.4,
                         edgecolor="none",
                     )
-                    ax[index].axhline(0, color="grey", alpha=0.3, linestyle="--")
-                    ax[index].set_title(f"{title}", fontsize=styled_font_size)  # Title with direction
-                ax[0].set_ylabel("Displacements ($\\AA$)", fontsize=styled_font_size)
+                    axes[index].axhline(0, color="grey", alpha=0.3, linestyle="--")
+                    axes[index].set_title(f"{title}", fontsize=styled_font_size)  # Title with direction
+                axes[0].set_ylabel("Displacements ($\\AA$)", fontsize=styled_font_size)
 
             else:  # else separated by direction
-                fig, ax = plt.subplots(
-                    1,
-                    3,
-                    figsize=(2.0 * styled_fig_size[0], 0.6 * styled_fig_size[1]),  # (13, 4),
-                    sharey=True,
-                    sharex=True,
-                )
+                if ax is not None:
+                    axes = [ax] if isinstance(ax, mpl.axes.Axes) else list(ax)
+                    if len(axes) != 3:
+                        raise ValueError(
+                            f"For ``separated_by_direction`` plots, ``ax`` must be a sequence of 3 "
+                            f"``Axes``, but got {len(axes)}."
+                        )
+                    fig = axes[0].get_figure()
+                else:
+                    fig, axes = plt.subplots(
+                        1,
+                        3,
+                        figsize=(2.0 * styled_fig_size[0], 0.6 * styled_fig_size[1]),  # (13, 4),
+                        sharey=True,
+                        sharex=True,
+                    )
+                # could make ``signed`` an option if demand for it, but for the (expected) rare use case
+                # the user can do this manually easily by default:
+                signed = True
                 for index, title in enumerate(["x", "y", "z"]):
-                    ax[index].scatter(
+                    axes[index].scatter(
                         disp_df["Distance to defect"],
-                        [abs(j[index]) for j in disp_df["Displacement vector"]],
+                        [v[index] if signed else abs(v[index]) for v in disp_df["Displacement vector"]],
                         c=disp_df["Species"].map(color_dict),
                         alpha=0.4,
                         edgecolor="none",
                     )
-                    ax[index].set_title(f"{title}")  # Title with direction
-                ax[0].set_ylabel("Site displacements ($\\AA$)", fontsize=styled_font_size)
+                    axes[index].set_title(f"{title}")  # Title with direction
+                axes[0].set_ylabel("Site displacements ($\\AA$)", fontsize=styled_font_size)
+                assert fig is not None  # typing
                 fig.subplots_adjust(wspace=0.07)  # Set separation between subplots
 
-            ax[1].set_xlabel("Distance to defect ($\\AA$)", fontsize=styled_font_size)
+            axes[1].set_xlabel("Distance to defect ($\\AA$)", fontsize=styled_font_size)
             patches = [mpl.patches.Patch(color=color_dict[i], label=i) for i in unique_species]
-            ax[0].legend(handles=patches)  # Add legend with species manually
-
+            axes[0].legend(handles=patches)  # Add legend with species manually
     return fig
+
+
+def _get_minimum_volume_ellipsoid(P, tolerance=5e-4):
+    """
+    Find the minimum volume ellipsoid which holds all the points.
+
+    Based on work by Nima Moshtagh:
+    https://www.mathworks.com/matlabcentral/fileexchange/9542
+    and following work:
+    https://cctbx.sourceforge.net/current/python/scitbx.math.minimum_covering_ellipsoid.html
+
+    Here, P is a numpy array of N dimensional points like:
+    P = [[x,y,z], <-- one point per line
+        [x,y,z],
+        ...
+        [x,y,z]]
+
+    Returns:
+    (center, radii, rotation)
+    """
+    P = np.array(P)
+    N, d = np.shape(P)
+
+    Q = np.vstack([np.copy(P.T), np.ones(N)])  # working array
+    QT = Q.T
+
+    err = 1.0 + tolerance
+    u = (1.0 / N) * np.ones(N)
+
+    while err > tolerance:  # Khachiyan Algorithm
+        V = np.dot(Q, np.dot(np.diag(u), QT))
+        M = np.diag(np.dot(QT, np.dot(np.linalg.inv(V), Q)))  # M the diagonal vector of an NxN matrix
+        j = np.argmax(M)
+        maximum = M[j]
+        step_size = (maximum - d - 1.0) / ((d + 1.0) * (maximum - 1.0))
+        new_u = (1.0 - step_size) * u
+        new_u[j] += step_size
+        err = np.linalg.norm(new_u - u)
+        u = new_u
+
+    center = np.dot(P.T, u)  # center of the ellipse
+
+    A = (  # the A matrix for the ellipse
+        np.linalg.inv(
+            np.dot(P.T, np.dot(np.diag(u), P)) - np.array([[a * b for b in center] for a in center])
+        )
+        / d
+    )
+
+    _U, s, rotation = np.linalg.svd(A)
+    # there can be some small numerical noise and ambiguity in this approach and ``numpy``\s SVD,
+    # so here we ensure consistent & reproducible output regardless of OS etc., favouring alignment
+    # with the positive octant (i.e. along [1, 1, 1]):
+    rotation *= np.where(np.dot(rotation, [1, 1, 1])[:, None] < -tolerance * 2, -1, 1)
+    radii = 1.0 / np.sqrt(s)
+
+    # similarly, the axes of (near-)degenerate radii (e.g. by symmetry) are arbitrary within the subspace
+    # they span, and so can flip with numerical noise (e.g. to a mirror-related solution with a different
+    # BLAS library), so we set them deterministically here:
+    degenerate_pairs = np.flatnonzero(np.isclose(radii[1:], radii[:-1], rtol=tolerance * 4, atol=0))
+    if len(degenerate_pairs) == 2:  # all radii (near-)equal, use Cartesian axes
+        rotation = np.eye(3)
+    elif len(degenerate_pairs) == 1:  # use x (or y if n ~ x) projected onto the plane normal to n
+        i = degenerate_pairs[0]
+        n = rotation[2 - 2 * i]  # non-degenerate axis
+        # skip x if within ~6° of n (norm < 0.1), safely away from low-index directions (>= 14° from x):
+        in_plane_axis = next(v for v in np.eye(3) - np.outer(n, n) if np.linalg.norm(v) > 0.1)
+        rotation[i] = in_plane_axis / np.linalg.norm(in_plane_axis)
+        rotation[i + 1] = np.cross(n, rotation[i])  # right-handed (det = +1), for consistent plot shading
+
+    return center, radii, rotation
 
 
 def calc_displacements_ellipsoid(
@@ -482,8 +674,8 @@ def calc_displacements_ellipsoid(
     matrix and dataframe of anisotropy information.
 
     Args:
-        defect_entry (DefectEntry):
-            ``DefectEntry`` object.
+        defect_entry (|DefectEntry|):
+            |DefectEntry| object.
         quantile (float):
             The quantile threshold for selecting significant displacements
             (between 0 and 1). Default is 0.8.
@@ -516,63 +708,6 @@ def calc_displacements_ellipsoid(
               If ``return_extras=True``, also returns ``disp_df`` and the
               points used to fit the ellipsoid, appended to the return tuple.
     """
-
-    def _get_minimum_volume_ellipsoid(P, tolerance=5e-4):
-        """
-        Find the minimum volume ellipsoid which holds all the points.
-
-        Based on work by Nima Moshtagh:
-        http://www.mathworks.com/matlabcentral/fileexchange/9542
-        and following work:
-        http://cctbx.sourceforge.net/current/python/scitbx.math.minimum_covering_ellipsoid.html
-
-        Here, P is a numpy array of N dimensional points like:
-        P = [[x,y,z], <-- one point per line
-            [x,y,z],
-            ...
-            [x,y,z]]
-
-        Returns:
-        (center, radii, rotation)
-        """
-        P = np.array(P)
-        N, d = np.shape(P)
-
-        Q = np.vstack([np.copy(P.T), np.ones(N)])  # working array
-        QT = Q.T
-
-        err = 1.0 + tolerance
-        u = (1.0 / N) * np.ones(N)
-
-        while err > tolerance:  # Khachiyan Algorithm
-            V = np.dot(Q, np.dot(np.diag(u), QT))
-            M = np.diag(np.dot(QT, np.dot(np.linalg.inv(V), Q)))  # M the diagonal vector of an NxN matrix
-            j = np.argmax(M)
-            maximum = M[j]
-            step_size = (maximum - d - 1.0) / ((d + 1.0) * (maximum - 1.0))
-            new_u = (1.0 - step_size) * u
-            new_u[j] += step_size
-            err = np.linalg.norm(new_u - u)
-            u = new_u
-
-        center = np.dot(P.T, u)  # center of the ellipse
-
-        A = (  # the A matrix for the ellipse
-            np.linalg.inv(
-                np.dot(P.T, np.dot(np.diag(u), P)) - np.array([[a * b for b in center] for a in center])
-            )
-            / d
-        )
-
-        U, s, rotation = np.linalg.svd(A)
-        # there can be some small numerical noise and ambiguity in this approach and ``numpy``\s SVD,
-        # so here we ensure consistent & reproducible output regardless of OS etc., favouring alignment
-        # with the positive octant (i.e. along [1, 1, 1]):
-        rotation *= np.where(np.dot(rotation, [1, 1, 1])[:, None] < -tolerance * 2, -1, 1)
-        radii = 1.0 / np.sqrt(s)
-
-        return center, radii, rotation
-
     disp_df = calc_site_displacements(
         defect_entry, relaxed_distances=relaxed_distances, relative_to_defect=True
     )
@@ -597,7 +732,9 @@ def calc_displacements_ellipsoid(
     if points.shape[0] >= 10:  # only proceed if there are at least 10 points over the threshold
         try:
             # Try to fit a minimum volume ellipsoid to the points
-            ellipsoid_center, ellipsoid_radii, ellipsoid_rotation = _get_minimum_volume_ellipsoid(points)
+            ellipsoid_center, ellipsoid_radii, ellipsoid_rotation = _get_minimum_volume_ellipsoid(
+                points, tolerance
+            )
             anisotropy_df = pd.DataFrame(
                 {
                     "Longest Radius": ellipsoid_radii[2],
@@ -638,8 +775,8 @@ def plot_displacements_ellipsoid(
     (default).
 
     Args:
-        defect_entry (DefectEntry):
-            ``DefectEntry`` object.
+        defect_entry (|DefectEntry|):
+            |DefectEntry| object.
         plot_ellipsoid (bool):
             If ``True``, plot the fitted ellipsoid in the crystal lattice.
         plot_anisotropy (bool):
@@ -765,9 +902,7 @@ def plot_displacements_ellipsoid(
         )
 
         # Create a 3D plot
-        style_file = style_file or f"{os.path.dirname(__file__)}/displacement.mplstyle"
-        plt.style.use(style_file)  # enforce style, as style.context currently doesn't work with jupyter
-        with plt.style.context(style_file):
+        with doped_plot_style(style_file, style="displacement"):
             fig = plt.figure(figsize=(10, 8))
             ax = fig.add_subplot(111, projection="3d")
 
@@ -856,15 +991,13 @@ def plot_displacements_ellipsoid(
         return fig
 
     def _mpl_plot_anisotropy(disp_df, anisotropy_df, style_file):
-        style_file = style_file or f"{os.path.dirname(__file__)}/displacement.mplstyle"
-        plt.style.use(style_file)  # enforce style, as style.context currently doesn't work with jupyter
-        with plt.style.context(style_file):
+        with doped_plot_style(style_file, style="displacement"):
             fig, axs = plt.subplots(1, 2, figsize=(14, 6))
 
             # Part 1: Displacement Distribution Box Plot
-            axs[0].boxplot(disp_df["Displacement"], vert=True, patch_artist=True)
+            axs[0].boxplot(disp_df["Displacement"], patch_artist=True)
             axs[0].set_title("Displacement Norm Distribution")
-            axs[0].set_ylabel("Displacement Norm (Å)")
+            axs[0].set_ylabel("Displacement Norm (Å)")
             axs[0].grid(False)
             axs[0].xaxis.set_visible(False)  # Hide x-axis labels for box plot
 
@@ -882,10 +1015,10 @@ def plot_displacements_ellipsoid(
 
                 # Add colorbar
                 cbar = plt.colorbar(scatter, ax=axs[1])
-                cbar.set_label("Ellipsoid Maximum Radius (Å)")
+                cbar.set_label("Ellipsoid Maximum Radius (Å)")
 
                 # Set titles and labels
-                axs[1].set_title(f"Anisotropy (Threshold = {anisotropy_df['Threshold'].iloc[0]:.3f} Å)")
+                axs[1].set_title(f"Anisotropy (Threshold = {anisotropy_df['Threshold'].iloc[0]:.3f} Å)")
                 axs[1].set_xlabel("2nd-Largest Radius / Largest Radius")
                 axs[1].set_ylabel("Shortest Radius / Largest Radius")
                 axs[1].set_xlim([0, 1])
@@ -901,7 +1034,7 @@ def plot_displacements_ellipsoid(
             cols=2,
             subplot_titles=[
                 "Displacement Norm Distribution",
-                f"Anisotropy (Threshold = {anisotropy_df['Threshold'].iloc[0]:.3f} Å)",
+                f"Anisotropy (Threshold = {anisotropy_df['Threshold'].iloc[0]:.3f} Å)",
             ],
             column_widths=[0.5, 0.5],
         )
@@ -914,7 +1047,7 @@ def plot_displacements_ellipsoid(
         # Add frame to Displacement Distribution plot
         fig.update_xaxes(linecolor="black", linewidth=1, row=1, col=1, mirror=True)
         fig.update_yaxes(
-            title_text="Displacement Norm (Å)", linecolor="black", linewidth=1, row=1, col=1, mirror=True
+            title_text="Displacement Norm (Å)", linecolor="black", linewidth=1, row=1, col=1, mirror=True
         )
 
         # Part 2: Anisotropy Scatter Plot
@@ -928,7 +1061,7 @@ def plot_displacements_ellipsoid(
                     "opacity": 0.5,
                     "color": anisotropy_df["Longest Radius"],  # set color according to column "a"
                     "colorscale": "rainbow",
-                    "colorbar": {"title": "Ellipsoid Maximum Radius (Å)", "titleside": "right"},
+                    "colorbar": {"title": {"text": "Ellipsoid Maximum Radius (Å)", "side": "right"}},
                 },
                 text=anisotropy_df["Longest Radius"],
                 hoverinfo="text",
@@ -983,14 +1116,13 @@ def plot_displacements_ellipsoid(
     return_list = []
     # If ellipsoid plotting is enabled, plot the ellipsoid with the given lattice matrix
     if plot_ellipsoid:
-        bulk_sc, defect_sc_with_site, defect_site_index = _get_bulk_struct_with_defect(defect_entry)
-        lattice_matrix = bulk_sc.as_dict()["lattice"]["matrix"]
-        func = _plotly_plot_ellipsoid if use_plotly else _mpl_plot_ellipsoid
+        lattice_matrix = _get_bulk_supercell(defect_entry).lattice.matrix
+        func: Callable[..., Any] = _plotly_plot_ellipsoid if use_plotly else _mpl_plot_ellipsoid
         args = [ellipsoid_center, ellipsoid_radii, ellipsoid_rotation, points, lattice_matrix]
         if not use_plotly:
             args.append(style_file)
 
-        return_list.append(func(*args))  # type: ignore
+        return_list.append(func(*args))
 
     # If anisotropy plotting is enabled, plot the ellipsoid's radii anisotropy
     if plot_anisotropy:
@@ -999,7 +1131,7 @@ def plot_displacements_ellipsoid(
         if not use_plotly:
             args.append(style_file)
 
-        return_list.append(func(*args))  # type: ignore
+        return_list.append(func(*args))
 
     return next(iter(return_list)) if len(return_list) == 1 else tuple(return_list)
 
@@ -1017,58 +1149,33 @@ def _get_bulk_struct_with_defect(defect_entry: DefectEntry) -> tuple:
     ``(bulk_sc_with_defect, defect_sc_with_defect, defect_site_index)``.
     """
     defect_type = defect_entry.defect.defect_type.name
-    bulk_sc_with_defect = _get_bulk_supercell(defect_entry).copy()
-    relaxed_sc_defect_frac_coords = _get_defect_supercell_frac_coords(defect_entry, relaxed=True)
-
-    defect_sc_with_defect = _get_defect_supercell(defect_entry).copy()
-    if defect_type == "Vacancy":  # Add Vacancy atom to defect structure
-        defect_sc_with_defect.append(
-            defect_entry.defect.site.specie,
-            relaxed_sc_defect_frac_coords,  # unrelaxed = relaxed site for vacancies
-            coords_are_cartesian=False,
-        )
-        defect_site_index: int | None = len(defect_sc_with_defect) - 1
-    elif defect_type == "Interstitial":  # If Interstitial, add interstitial site to bulk structure
-        bulk_sc_with_defect.append(
-            defect_entry.defect.site.specie,
-            relaxed_sc_defect_frac_coords,  # _relaxed_ defect site for interstitials
-            coords_are_cartesian=False,
-        )
-        # Get index of defect site in defect supercell; typically the last or first, so check these
-        # first for speed
-        defect_site_index = next(
-            (
-                trial_idx
-                for trial_idx in [len(defect_sc_with_defect) - 1, 0]
-                if np.allclose(
-                    defect_sc_with_defect[trial_idx].frac_coords,
-                    relaxed_sc_defect_frac_coords,  # _relaxed_ defect site
-                    atol=1e-2,
-                )
-            ),
-            None,
-        )
-        defect_site_index = defect_site_index or defect_sc_with_defect.index(
-            _get_defect_supercell_site(defect_entry, relaxed=True)
-        )
-
-    elif defect_type == "Substitution":  # If Substitution, replace site in bulk supercell
-        unrelaxed_sc_defect_frac_coords = _get_defect_supercell_frac_coords(defect_entry, relaxed=False)
-        bulk_sc_with_defect.replace(
-            bulk_sc_with_defect.index(
-                get_matching_site(
-                    unrelaxed_sc_defect_frac_coords,
-                    bulk_sc_with_defect,
-                )
-            ),
-            defect_entry.defect.site.specie,
-            unrelaxed_sc_defect_frac_coords,  # _unrelaxed_ defect site for bulk_sc_with_defect
-            coords_are_cartesian=False,
-        )
-        # Get index of defect site in defect supercell (may differ from bulk site index)
-        defect_site_index = defect_sc_with_defect.index(
-            _get_defect_supercell_site(defect_entry, relaxed=True)
-        )
-    else:
+    if defect_type not in {"Vacancy", "Interstitial", "Substitution"}:
         raise ValueError(f"Defect type {defect_type} not supported")
-    return bulk_sc_with_defect, defect_sc_with_defect, defect_site_index
+    species = defect_entry.defect.site.specie
+    bulk_sc = _get_bulk_supercell(defect_entry).copy()
+    relaxed_frac_coords = _get_defect_supercell_frac_coords(defect_entry, relaxed=True)
+    assert relaxed_frac_coords is not None  # always set for a parsed defect entry
+
+    # remove any rigid translation drift (e.g. due to rattling), placing the relaxed supercell and defect
+    # site in the same frame as the bulk supercell -- otherwise it spuriously adds to every displacement:
+    defect_sc, shifted_frac_coords = remove_translation_drift(
+        _get_defect_supercell(defect_entry), bulk_sc, relaxed_frac_coords
+    )
+    if defect_type == "Vacancy":  # add the vacancy site to the defect structure; vacancy site defined...
+        defect_sc.append(species, relaxed_frac_coords, coords_are_cartesian=False)
+        return bulk_sc, defect_sc, len(defect_sc) - 1  # ...in the _bulk_ frame, so unaffected by drift
+
+    # index of the (relaxed) defect site in the defect supercell, which may differ from the bulk site
+    # index; matched on coordinates, as the drift removal above has shifted all sites:
+    defect_site_index = defect_sc.index(get_matching_site(shifted_frac_coords, defect_sc))
+    if defect_type == "Interstitial":  # add the relaxed interstitial site to the bulk structure
+        bulk_sc.append(species, shifted_frac_coords, coords_are_cartesian=False)
+    else:  # Substitution; replace the (unrelaxed) bulk site with the defect species
+        unrelaxed_frac_coords = _get_defect_supercell_frac_coords(defect_entry, relaxed=False)
+        bulk_sc.replace(
+            bulk_sc.index(get_matching_site(unrelaxed_frac_coords, bulk_sc)),
+            species,
+            unrelaxed_frac_coords,
+            coords_are_cartesian=False,
+        )
+    return bulk_sc, defect_sc, defect_site_index

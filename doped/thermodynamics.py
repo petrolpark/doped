@@ -6,15 +6,15 @@ potentials, charge transition levels, defect/carrier concentrations etc.
 
 import contextlib
 import importlib.util
-import os
+import statistics
 import warnings
 from collections import defaultdict
-from collections.abc import Callable, Iterable
-from copy import deepcopy
-from functools import partial, reduce
+from collections.abc import Callable, Iterable, Iterator
+from copy import copy
+from functools import lru_cache, partial, reduce
 from itertools import chain, product
 from operator import methodcaller
-from typing import TYPE_CHECKING, Any, TypeAlias, Union
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -23,40 +23,50 @@ from matplotlib import colors
 from matplotlib.figure import Figure
 from monty.json import MSONable
 from monty.serialization import dumpfn, loadfn
+from pymatgen.analysis.defects.corrections.freysoldt import get_spherically_averaged_dielectric
 from pymatgen.core.composition import Composition, Element
-from pymatgen.electronic_structure.dos import Dos, FermiDos, Spin, f0
+from pymatgen.electronic_structure.dos import Dos, FermiDos, Spin
 from pymatgen.io.vasp import Vasprun
 from pymatgen.util.typing import PathLike
 from scipy.optimize import brentq
 from scipy.spatial import HalfspaceIntersection
 from tqdm import tqdm
 
-from doped import _doped_obj_properties_methods
 from doped.chemical_potentials import (
     ChemicalPotentialGrid,
-    get_X_poor_limit,
-    get_X_rich_limit,
+    _get_bulk_comp_from_chempots,
+    get_X_rich_poor_limit,
     plot_chempot_heatmap,
 )
-from doped.core import (
-    DefectEntry,
-    _get_dft_chempots,
-    _no_chempots_warning,
-    _orientational_degeneracy_warning,
-)
+from doped.core import DefectEntry, _get_abs_chempots, _get_bulk_supercell, _no_chempots_warning
 from doped.generation import sort_defect_entries
-from doped.utils.efficiency import _fast_dict_deepcopy_max_two_levels
-from doped.utils.parsing import (
-    _compare_incar_tags,
-    _compare_kpoints,
-    _compare_potcar_symbols,
-    _get_bulk_supercell,
-    _get_defect_supercell_site,
-    get_nelect_from_vasprun,
-    get_vasprun,
+from doped.io import get_backend
+from doped.utils import _doped_obj_properties_methods, _signed_charge
+from doped.utils._optimise import (
+    _beam_zoom_search,
+    _default_grid_resolution,
+    _independent_columns,
+    _landscape_smoothness_scale,
 )
-from doped.utils.plotting import _rename_key_and_dicts, formation_energy_plot
-from doped.utils.symmetry import cluster_coords, get_all_equiv_sites, get_primitive_structure, get_sga
+from doped.utils.configurations import apply_s2_to_s1_transformation, get_transformation_from_s2_to_s1
+from doped.utils.efficiency import _fast_dict_deepcopy_max_two_levels
+from doped.utils.plotting import (
+    TransitionLevel,
+    _format_TL_charge_label,
+    _rename_key_and_dicts,
+    _resolve_color_grouping,
+    doped_plot_style,
+    formation_energy_plot,
+    get_defect_type_palette,
+    transition_level_diagram,
+)
+from doped.utils.symmetry import (
+    LinkageMethod,
+    cluster_coords,
+    get_all_equiv_sites,
+    get_primitive_structure,
+    get_sga,
+)
 
 if TYPE_CHECKING:
     with contextlib.suppress(ImportError):
@@ -97,12 +107,51 @@ def _parse_limit(chempots: dict, limit: str | None = None):
             _raise_limit_with_user_chempots_error(no_chempots=True)
         if "No User Chemical Potentials" in chempots["limits"]:
             _raise_limit_with_user_chempots_error(no_chempots=False)
-        if "rich" in limit:
-            limit = get_X_rich_limit(limit.split("-")[0], chempots)
-        elif "poor" in limit:
-            limit = get_X_poor_limit(limit.split("-")[0], chempots)
+        if "rich" in limit or "poor" in limit:
+            limit = get_X_rich_poor_limit(limit, chempots)
 
     return limit
+
+
+def _get_limits_to_plot(chempots: dict, composition: str | Composition | None = None) -> list[str]:
+    """
+    Get the default chemical potential limits for plotting: the most anion-rich
+    (i.e. most-electronegative-rich) and most cation-rich (i.e. most-
+    electropositive-rich) limits for the host ``composition``, in the order
+    they appear in ``chempots["limits"]`` and de-duplicated if they correspond
+    to the same limit (e.g. for elemental systems).
+
+    If ``composition`` is not provided, it is auto-determined from the limit
+    names in ``chempots`` (see
+    :func:`~doped.chemical_potentials._get_bulk_comp_from_chempots`).
+
+    Falls back to returning all limits if there are only <=2 limits, or if
+    anion/cation detection fails (e.g. undeterminable host composition, or
+    missing electronegativity data).
+    """
+    all_limits = list(chempots["limits"].keys())
+    if len(all_limits) <= 2:
+        return all_limits
+
+    try:
+        if composition is None:
+            composition = _get_bulk_comp_from_chempots(chempots)
+        if composition is None:
+            return all_limits
+        elements = Composition(composition).elements
+        cation = min(elements, key=lambda el: el.X)
+        anion = max(elements, key=lambda el: el.X)
+        if np.isnan(cation.X) or np.isnan(anion.X):
+            return all_limits
+        selected = {
+            get_X_rich_poor_limit(
+                el.symbol, chempots, warn_if_multiple=False, bulk_composition=composition
+            )
+            for el in (cation, anion)
+        }
+        return [limit for limit in all_limits if limit in selected]  # preserve chempots dict order
+    except Exception:  # electronegativity / limit detection failed, plot all limits
+        return all_limits
 
 
 def get_rich_poor_limit_dict(chempots: dict) -> dict:
@@ -125,15 +174,35 @@ def get_rich_poor_limit_dict(chempots: dict) -> dict:
 
     comps = {comp for key in chempots["limits"] for comp in key.split("-")}
     elts = {element.symbol for comp in comps for element in Composition(comp).elements}
-    limit_dict = {f"{elt}-rich": get_X_rich_limit(elt, chempots) for elt in elts}
-    limit_dict.update({f"{elt}-poor": get_X_poor_limit(elt, chempots) for elt in elts})
-    return limit_dict
+    return {
+        f"{elt}-{rich_or_poor}": get_X_rich_poor_limit(elt, chempots, rich=(rich_or_poor == "rich"))
+        for elt in elts
+        for rich_or_poor in ["rich", "poor"]
+    }
 
 
-def _get_limit_name_from_dict(limit, limit_rich_poor_dict, bracket=False):
+def _get_rich_poor_limit_name_from_dict(
+    limit: str, limit_rich_poor_dict: dict[str, str], bracket: bool = False
+) -> str:
+    """
+    Given a chemical potential limit ``limit``, get the corresponding key in
+    ``limit_rich_poor_dict`` (which should be a dict of ``{rich/poor limit
+    name: limit}`` (e.g. ``{"Mg-rich": "MgO-Mg"...}``)) where ``limit`` is a
+    value.
+
+    Favours 'rich' limits over 'poor' (e.g. 'O-rich' favoured over 'Mg-poor'
+    for MgO), and includes the actual limit name in parentheses in the output
+    if ``bracket`` is ``True``.
+    """
     if limit_rich_poor_dict and limit in limit_rich_poor_dict.values():
+        # sort dict to favour 'rich' before 'poor' (e.g. 'O-rich' favoured over 'Mg-poor' for MgO)
+        sorted_rich_poor_dict = dict(
+            sorted(
+                limit_rich_poor_dict.items(), key=lambda item: ("rich" in item[0], item[0]), reverse=True
+            )
+        )
         # get first key with matching value:
-        x_rich_poor = list(limit_rich_poor_dict.keys())[list(limit_rich_poor_dict.values()).index(limit)]
+        x_rich_poor = list(sorted_rich_poor_dict.keys())[list(sorted_rich_poor_dict.values()).index(limit)]
         return f"{x_rich_poor} ({limit})" if bracket else x_rich_poor
     return limit
 
@@ -175,7 +244,7 @@ def _parse_chempots(
             chempots = {
                 "limits": {"User Chemical Potentials": el_refs},
                 "elemental_refs": el_refs,
-                "limits_wrt_el_refs": {"User Chemical Potentials": {el: 0 for el in el_refs}},
+                "limits_wrt_el_refs": {"User Chemical Potentials": dict.fromkeys(el_refs, 0)},
             }
 
         return chempots, el_refs
@@ -203,7 +272,7 @@ def _parse_chempots(
     if el_refs is None:
         chempots = {
             "limits": {"User Chemical Potentials": chempots},
-            "elemental_refs": {el: 0 for el in chempots},
+            "elemental_refs": dict.fromkeys(chempots, 0),
             "limits_wrt_el_refs": {"User Chemical Potentials": chempots},
         }
 
@@ -223,13 +292,13 @@ def _parse_chempots(
 def raw_energy_from_chempots(composition: str | dict | Composition, chempots: dict) -> float:
     """
     Given an input composition (as a ``str``, ``dict`` or ``pymatgen``
-    ``Composition`` object) and chemical potentials dictionary, get the
+    |Composition| object) and chemical potentials dictionary, get the
     corresponding raw energy of the composition (i.e. taking the energies given
     in the ``'limits'`` subdicts of ``chempots``, in the ``doped`` chemical
     potentials dictionary format).
 
     Args:
-        composition (Union[str, dict, Composition]):
+        composition (str | dict | |Composition|):
             Composition to get the raw energy of.
         chempots (dict):
             Chemical potentials dictionary.
@@ -241,7 +310,8 @@ def raw_energy_from_chempots(composition: str | dict | Composition, chempots: di
         composition = Composition(composition)
 
     if "limits" not in chempots:
-        chempots, _el_refs = _parse_chempots(chempots)  # type: ignore
+        # non-``None`` dict input -> parsed chempots are non-``None``:
+        chempots, _el_refs = cast("tuple[dict, dict | None]", _parse_chempots(chempots))
 
     raw_energies_dict = dict(next(iter(chempots["limits"].values())))
 
@@ -263,17 +333,17 @@ def group_defects_by_type_and_distance(
     defect_entries: list[DefectEntry],
     dist_tol: float = 1.5,
     symprec: float = 0.1,
-    method: str = "single",
+    method: LinkageMethod = "single",
 ) -> dict[str, dict[int, set[DefectEntry]]]:
     """
-    Given an input list of ``DefectEntry`` objects, returns a dictionary of
+    Given an input list of |DefectEntry| objects, returns a dictionary of
     format ``{simple defect name: {cluster index: {DefectEntry, ...}}``, with
     defect types as keys, and values being sub-dictionaries of defect entries
     clustered according to the given ``dist_tol`` distance tolerance (between
     symmetry-equivalent sites in the bulk supercell) and clustering ``method``.
     ``simple defect name`` is the nominal defect type (e.g. ``Te_i`` for
-    ``Te_i_Td_Cd2.83_+2``) and ``{DefectEntry, ...}`` is a set of
-    ``DefectEntry`` objects which have been grouped in the same cluster.
+    ``Te_i_Td_Cd2.83_+2``) and ``{DefectEntry, ...}`` is a set of |DefectEntry|
+    objects which have been grouped in the same cluster.
 
     This is used to group together different defect entries (different charge
     states, and/or ground and metastable states (different spin or geometries))
@@ -290,11 +360,11 @@ def group_defects_by_type_and_distance(
     distances and resulting clustering behaviour.
 
     Args:
-        defect_entries (list[DefectEntry]):
-            A list of ``DefectEntry`` objects to group together based on type
+        defect_entries (list[|DefectEntry|]):
+            A list of |DefectEntry| objects to group together based on type
             and distance between symmetry-equivalent sites.
         dist_tol (float):
-            Distance threshold (in Å) for clustering equivalent defect sites.
+            Distance threshold (in Å) for clustering equivalent defect sites.
             (Default: 1.5)
         symprec (float):
             Symmetry precision for finding equivalent sites in the bulk
@@ -339,12 +409,12 @@ def group_defects_by_distance(
     entry_list: list[DefectEntry],
     dist_tol: float = 1.5,
     symprec: float = 0.1,
-    method: str = "centroid",
+    method: LinkageMethod = "average",
 ) -> dict[int, set[DefectEntry]]:
     r"""
-    Given an input list of ``DefectEntry`` objects, returns a dictionary of
+    Given an input list of |DefectEntry| objects, returns a dictionary of
     defect entries clustered according to the given ``dist_tol`` distance
-    tolerance (between symmetry-equivalent sites in the bulk supercell) and
+    tolerance (between symmetry-equivalent sites in the bulk structure) and
     clustering ``method``; format: ``{cluster index: {DefectEntry, ...}}``.
 
     This is used to group together different defect entries (different charge
@@ -367,41 +437,70 @@ def group_defects_by_distance(
     distances and resulting clustering behaviour.
 
     Args:
-        entry_list ([DefectEntry, ...]):
-            A list of ``DefectEntry`` objects to group together.
+        entry_list ([|DefectEntry|, ...]):
+            A list of |DefectEntry| objects to group together.
         dist_tol (float):
-            Distance threshold (in Å) for clustering equivalent defect sites.
+            Distance threshold (in Å) for clustering equivalent defect sites.
             (Default: 1.5)
         symprec (float):
             Symmetry precision for finding equivalent sites in the bulk
-            supercell, for site clustering. Default is 0.1 (matching ``doped``
+            structure, for site clustering. Default is 0.1 (matching ``doped``
             default for point symmetry determination for relaxed defect
             supercells).
         method (str):
-            Clustering algorithm to use with the ``scipy`` ``linkage()``
-            function. Default is ``"centroid"`` (typically best when handling
-            many defects, avoiding large daisy-chaining effects).
-            Recommended choices include ``"centroid"`` (which clusters sites
-            based on the distance between cluster centroids, vs ``dist_tol``)
-            or ``"single"`` (clusters based on the minimum distance between any
-            pair of sites, vs ``dist_tol``). See ``scipy`` ``linkage()`` for
-            other choices.
+            Clustering algorithm to use with ``linkage()``. Default is
+            ``"average"``, which is typically better than the ``scipy`` default
+            of ``"single`` for defect site clustering, as it avoids
+            unintentional daisy-chaining effects. Another reasonable choice is
+            ``"complete"``, which ensures that no two sites in a given cluster
+            are more than ``tol`` apart. See the docstrings and source code of
+            :func:`~doped.utils.symmetry.cluster_coords` for more details.
+            ``"centroid"``/``"median"``/``"ward"`` should not be used for
+            as they assume a flat Euclidean space, which is violated with PBC
+            distances.
 
     Returns:
         dict: Dictionary of ``{cluster index: {DefectEntry, ...}}``.
     """
-    bulk_supercell = _get_bulk_supercell(entry_list[0])
-    bulk_lattice = bulk_supercell.lattice
-    bulk_supercell_sga = get_sga(bulk_supercell, symprec=symprec)
-    symm_bulk_struct = bulk_supercell_sga.get_symmetrized_structure()
+    clustered_indices = _group_defects_by_distance(  # cached on a hashable (tuple) ``entry_list``
+        tuple(entry_list), dist_tol=dist_tol, symprec=symprec, method=method
+    )
+    return {  # return fresh dict/sets, so callers can safely mutate the output:
+        cluster_idx: {entry_list[i] for i in index_set}
+        for cluster_idx, index_set in clustered_indices.items()
+    }
 
-    equiv_sites_entries_dict: dict[tuple[tuple[float, float, float], ...], list[DefectEntry]] = (
+
+@lru_cache(maxsize=1000)
+def _group_defects_by_distance(
+    entry_list: tuple[DefectEntry, ...],
+    dist_tol: float = 1.5,
+    symprec: float = 0.1,
+    method: LinkageMethod = "average",
+) -> dict[int, frozenset[int]]:
+    """
+    Cached implementation of :func:`group_defects_by_distance`, returning
+    clusters of `indices` from ``entry_list``.
+
+    Takes a (hashable) ``tuple`` of |DefectEntry| objects so that results can
+    be cached w/``functools.lru_cache``. Indices (rather than the entry
+    objects) are returned so that cache hits -- possible from equal-hashing but
+    distinct entries, whose un-hashed state (e.g. ``calculation_metadata``) may
+    differ -- never return previously-cached entry objects; the public wrapper
+    rebuilds ``{cluster index: {DefectEntry, ...}}``.
+    """
+    reference_entry = entry_list[0]
+    bulk_structure = reference_entry.defect.structure
+    bulk_sga = get_sga(bulk_structure, symprec=symprec)
+    symm_bulk_struct = bulk_sga.get_symmetrized_structure()
+
+    equiv_fcoords_entries_dict: dict[tuple[tuple[float, float, float], ...], list[DefectEntry]] = (
         defaultdict(list)
-    )  # {(equiv defect sites): entry list}}
+    )  # {(equiv defect site frac coords): entry list}}
 
     # Clustering Workflow:
-    # 1. Generate ``equiv_sites_entries_dict``: {(equiv defect sites): entry list}, initially joining
-    #    together any entries which are within min(0.05, dist_tol) Å of each other (i.e. (near-)exact
+    # 1. Generate ``equiv_fcoords_entries_dict``: {(equiv defect sites): entry list}, initially joining
+    #    together any entries which are within min(0.05, dist_tol) Å of each other (i.e. (near-)exact
     #    matches).
     # 2. Cluster equivalent defect sites using ``cluster_coords`` with ``dist_tol``.
     # 3. Take unique clusters (of equivalent sites) and start with the largest (i.e. accounting for the
@@ -412,77 +511,115 @@ def group_defects_by_distance(
     #    already members of an earlier defect entry cluster.
 
     for entry in entry_list:
-        # TODO: Try using defect structure (now defined in primitive, and doesn't have potential
-        #  periodicity-breaking issues), time and see how much faster, and fall back to old approach if
-        #  any issues
-        entry_bulk_supercell = _get_bulk_supercell(entry)
-        if entry_bulk_supercell.lattice != bulk_lattice:
-            # recalculate if bulk supercell differs
-            bulk_supercell_sga = get_sga(entry_bulk_supercell, symprec=symprec)
-            symm_bulk_struct = bulk_supercell_sga.get_symmetrized_structure()
+        # using primitive (rather than bulk supercell) here should mostly avoid periodicity-breaking issues
+        entry_bulk_structure = entry.defect.structure
+        entry_bulk_site = entry.defect.site
+        entry_equiv_sites = getattr(entry.defect, "equivalent_sites", None)
+        if entry_bulk_structure != bulk_structure:
+            # bulk structures differ, so need to try transforming the ``entry_bulk_site`` (and equiv sites)
+            # to match the ``bulk_structure`` used for all defect entries here
+            trans = get_transformation_from_s2_to_s1(bulk_structure, entry_bulk_structure)
+            if trans is not None:
+                supercell_matrix, trans_vector, mapping = trans
+                extended = entry_bulk_structure.copy()
+                # extend bulk structure to include defect site:
+                extended.append(entry_bulk_site.species, entry_bulk_site.frac_coords)
+                if entry_equiv_sites:
+                    extended.extend(entry_equiv_sites)
+                reoriented_extended = apply_s2_to_s1_transformation(
+                    bulk_structure,
+                    extended,
+                    supercell_matrix,
+                    trans_vector,
+                    mapping,
+                    new_lattice="struct1",  # ``bulk_structure`` lattice
+                )
+                entry_bulk_site = reoriented_extended[len(bulk_structure)]  # get reoriented defect site
+                entry_bulk_structure = bulk_structure
+                if entry_equiv_sites:
+                    entry_equiv_sites = reoriented_extended[len(bulk_structure) + 1 :]
 
-        # need to use relaxed defect site if bulk_site not in calculation_metadata:
-        bulk_site = entry.calculation_metadata.get("bulk_site") or _get_defect_supercell_site(entry)
-        assert bulk_site is not None, "No bulk site found in defect entry calculation metadata!"
+            else:
+                warnings.warn(
+                    f"The bulk primitive structure for defect entry '{entry.name}' differs from that of "
+                    f"the reference entry ({reference_entry.name}; first in ``entry_list``), and "
+                    f"automatic reorientation failed. This may lead to incorrect site clustering, which "
+                    f"could affect defect concentration calculations (mostly only in extremely high "
+                    f"concentration regimes)."
+                )
 
-        # get min distances to each equiv_site_tuple for previously checked defect entries:
+        # get min distances to each equiv_fcoords_tuple for previously checked defect entries:
         min_dist_list = [  # min dist for all equiv site tuples, in case multiple less than dist_tol
-            bulk_site.lattice.get_all_distances(bulk_site.frac_coords, list(equiv_site_tuple)).min()
-            for equiv_site_tuple in equiv_sites_entries_dict
+            entry_bulk_site.lattice.get_all_distances(
+                entry_bulk_site.frac_coords, list(equiv_fcoords_tuple)
+            ).min()
+            for equiv_fcoords_tuple in equiv_fcoords_entries_dict
         ]
 
         if min_dist_list and min(min_dist_list) < min(
             0.05, dist_tol
         ):  # near-exact match, add to corresponding entry list
             idxmin = np.argmin(min_dist_list)  # entry list
-            equiv_sites_entries_dict[list(equiv_sites_entries_dict.keys())[idxmin]].append(entry)
+            equiv_fcoords_entries_dict[list(equiv_fcoords_entries_dict.keys())[idxmin]].append(entry)
 
         else:  # no exact match found, add new entry
-            try:
-                equiv_site_tuple = tuple(  # tuple because lists aren't hashable (can't be dict keys)
-                    tuple(site.frac_coords) for site in symm_bulk_struct.find_equivalent_sites(bulk_site)
+            if entry_equiv_sites:
+                equiv_fcoords_tuple = tuple(  # tuple because lists aren't hashable (can't be dict keys)
+                    tuple(site.frac_coords) for site in entry_equiv_sites
                 )
-            except ValueError:  # likely interstitials, need to add equiv sites to tuple
-                equiv_site_tuple = tuple(  # tuple because lists aren't hashable (can't be dict keys)
-                    tuple(frac_coords)  # type: ignore
-                    for frac_coords in get_all_equiv_sites(
-                        bulk_site.frac_coords,
-                        symm_bulk_struct,
-                        symprec=symprec,
-                        just_frac_coords=True,
-                        return_symprec_and_dist_tol_factor=False,
+            else:
+                try:
+                    equiv_fcoords_tuple = (
+                        tuple(  # tuple because lists aren't hashable (can't be dict keys)
+                            tuple(site.frac_coords)
+                            for site in symm_bulk_struct.find_equivalent_sites(entry_bulk_site)
+                        )
                     )
-                )
+                except ValueError:  # likely interstitials, need to add equiv sites to tuple
+                    equiv_fcoords_tuple = (
+                        tuple(  # tuple because lists aren't hashable (can't be dict keys)
+                            tuple(frac_coords)
+                            for frac_coords in cast(  # just_frac_coords=True -> list[np.ndarray]
+                                "list[np.ndarray]",
+                                get_all_equiv_sites(
+                                    entry_bulk_site.frac_coords,
+                                    symm_bulk_struct,
+                                    symprec=symprec,
+                                    just_frac_coords=True,
+                                ),
+                            )
+                        )
+                    )
 
-            equiv_sites_entries_dict[equiv_site_tuple].append(entry)
+            equiv_fcoords_entries_dict[equiv_fcoords_tuple].append(entry)
 
-    all_frac_coords = list(chain.from_iterable(equiv_sites_entries_dict.keys()))
+    all_frac_coords = list(chain.from_iterable(equiv_fcoords_entries_dict.keys()))
 
     # cn is an array of cluster numbers, of length ``len(all_frac_coords)``, so we take the set of
     # cluster numbers ``n`` to get unique cluster numbers, sort by cluster size to favour larger
     # clusters (see workflow comment above), using ``np.where(cn == n)[0]`` to get the indices of ``cn`` /
     # ``all_frac_coords`` which are in cluster ``n``, and then also by index for deterministic behaviour:
     # centroid usually best method to avoid large daisy-chaining effects with many defects:
-    cn = cluster_coords(all_frac_coords, bulk_supercell, dist_tol=dist_tol, method=method)
+    cn = cluster_coords(all_frac_coords, bulk_structure, dist_tol=dist_tol, method=method)
     unique_clusters = sorted(
         set(cn), key=lambda n: (len(np.where(cn == n)[0]), min(np.where(cn == n)[0])), reverse=True
     )
 
     clustered_defect_entries: dict[int, set[DefectEntry]] = {}  # {cluster index: {DefectEntry, ...}}
 
-    def map_coords_to_keys(equiv_sites_entries_dict):
+    def map_coords_to_keys(equiv_fcoords_entries_dict):
         coord_to_key_map = {}
-        for key in equiv_sites_entries_dict:
+        for key in equiv_fcoords_entries_dict:
             for coord in key:
                 coord_to_key_map[coord] = key
         return coord_to_key_map
 
     # Pre-compute the map for quick look-up
-    coord_to_key_map = map_coords_to_keys(equiv_sites_entries_dict)
+    coord_to_key_map = map_coords_to_keys(equiv_fcoords_entries_dict)
 
     for n in unique_clusters:
         defect_entries = chain.from_iterable(  # get the corresponding defect entries:
-            equiv_sites_entries_dict.get(  # get corresponding key and thus entries
+            equiv_fcoords_entries_dict.get(  # get corresponding key and thus entries
                 coord_to_key_map[all_frac_coords[i]], []
             )
             for i in np.where(cn == n)[0]
@@ -494,14 +631,21 @@ def group_defects_by_distance(
         }:
             clustered_defect_entries[n] = new_entries_to_cluster
 
-    return clustered_defect_entries
+    # return clusters of indices into ``entry_list`` rather than the entry objects themselves (to avoid
+    # caching issues; docstring); identity-based mapping, as equal-but-distinct duplicate entries share
+    # hash/equality:
+    index_by_id = {id(entry): i for i, entry in enumerate(entry_list)}
+    return {
+        cluster_idx: frozenset(index_by_id[id(entry)] for entry in entries)
+        for cluster_idx, entries in clustered_defect_entries.items()
+    }
 
 
 def group_defects_by_name(entry_list: list[DefectEntry]) -> dict[str, set[DefectEntry]]:
     """
-    Given an input list of ``DefectEntry`` objects, returns a dictionary of
+    Given an input list of |DefectEntry| objects, returns a dictionary of
     ``{defect name without charge: [DefectEntry]}``, where the values are lists
-    of ``DefectEntry`` objects with the same defect name (excluding charge
+    of |DefectEntry| objects with the same defect name (excluding charge
     state).
 
     The ``DefectEntry.name`` attributes are used to get the defect names. These
@@ -517,14 +661,14 @@ def group_defects_by_name(entry_list: list[DefectEntry]) -> dict[str, set[Defect
     ``{"v_Cd_C3v": [v_Cd_C3v_+1, v_Cd_C3v_+2], "v_Cd_Td": [v_Cd_Td_+1]}``.
 
     Args:
-        entry_list ([DefectEntry]):
-            A list of ``DefectEntry`` objects to group together by defect name
+        entry_list ([|DefectEntry|]):
+            A list of |DefectEntry| objects to group together by defect name
             (without charge).
 
     Returns:
         dict: Dictionary of ``{defect name without charge: [DefectEntry]}``.
     """
-    from doped.analysis import check_and_set_defect_entry_name
+    from doped.parsing import check_and_set_defect_entry_name  # avoid circular import
 
     grouped_entries: dict[str, set[DefectEntry]] = {}  # dict for groups of entries with the same prefix
 
@@ -545,7 +689,7 @@ def group_defects_by_name(entry_list: list[DefectEntry]) -> dict[str, set[Defect
 
 def name_defect_cluster(entry_list: list[DefectEntry]) -> str:
     """
-    Given a list of ``DefectEntry`` objects (assumed to be a 'defect
+    Given a list of |DefectEntry| objects (assumed to be a 'defect
     cluster/group'), determines and returns a representative name for the
     cluster.
 
@@ -559,8 +703,8 @@ def name_defect_cluster(entry_list: list[DefectEntry]) -> str:
     cluster.
 
     Args:
-        entry_list (list[DefectEntry]):
-            List of ``DefectEntry`` objects constituting the defect cluster.
+        entry_list (list[|DefectEntry|]):
+            List of |DefectEntry| objects constituting the defect cluster.
 
     Returns:
         str: Representative defect name (without charge) for the cluster.
@@ -612,10 +756,85 @@ def name_defect_cluster(entry_list: list[DefectEntry]) -> str:
     )
 
 
+class _VectorisedConcData(NamedTuple):
+    """
+    Parallel arrays over all defect entries (with one row per entry, in
+    ``DefectThermodynamics.all_entries`` iteration order throughout), and the
+    vectorised concentration function, built by
+    ``DefectThermodynamics._vectorised_conc_fn``.
+
+    Structured format for defect concentration data, to allow efficient
+    vectorised concentration calculations.
+    """
+
+    charges: np.ndarray  # defect charge states
+    names: tuple[str, ...]  # defect names (without charge)
+    vbm_energies: np.ndarray  # formation energies at the VBM (Fermi level = 0)
+    site_concs: np.ndarray  # bulk site concentrations (cm^-3)
+    cluster_keys: list  # site-competition cluster key of each entry (``clustered_defect_entries``)
+    conc_fn: Callable[[float, float], np.ndarray]  # (fermi_level, temperature) -> concentrations (cm^-3)
+    defect_names: np.ndarray  # unique defect names, and each entry's index into them -- i.e. the
+    entry_to_defect: np.ndarray  # ``np.unique(names, return_inverse=True)`` DefectEntry -> Defect map
+
+    def formation_energies(self, fermi_level: float) -> np.ndarray:
+        """
+        Per-entry defect formation energies at ``fermi_level`` (in eV, relative
+        to the VBM); linear in Fermi level with slope = charge.
+        """
+        return self.vbm_energies + self.charges * fermi_level
+
+    def formatted_charges(self, skip_formatting: bool = False) -> np.ndarray | list[str]:
+        """
+        Per-entry charge states, as ``int``s (``skip_formatting=True``) or
+        sign-prefixed strings ("+1", "-2", ...).
+        """
+        if skip_formatting:
+            return self.charges.astype(int)
+        return [_signed_charge(int(charge)) for charge in self.charges]
+
+    def defect_totals(self, concentrations: np.ndarray) -> np.ndarray:
+        """
+        NaN-safe total concentration of each defect (i.e. summed over its
+        charge states, with NaN rows excluded), ordered as ``defect_names``;
+        broadcast back to per-entry rows via ``[self.entry_to_defect]``.
+        """
+        return np.bincount(
+            self.entry_to_defect,
+            np.where(np.isnan(concentrations), 0.0, concentrations),
+            minlength=len(self.defect_names),
+        )
+
+    def rescale_to_totals(self, concentrations: np.ndarray, totals: np.ndarray) -> np.ndarray:
+        """
+        Rescale per-entry ``concentrations`` so that each defect's summed total
+        matches ``totals`` (ordered as ``defect_names``), preserving relative
+        charge state populations -- i.e. the frozen-defect (quenching)
+        constraint.
+        """
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            return concentrations * (totals / self.defect_totals(concentrations))[self.entry_to_defect]
+
+
+@lru_cache(maxsize=4)  # content-keyed, so rebuilt on any entries/formatting change
+def _cached_conc_multiindex(names: tuple, charges: tuple) -> pd.MultiIndex:
+    return pd.MultiIndex.from_arrays([list(names), list(charges)], names=["Defect", "Charge"])
+
+
+def _conc_multiindex(names: tuple, charges: tuple) -> pd.MultiIndex:
+    r"""
+    The (Defect, Charge) ``MultiIndex`` for per-charge concentration
+    ``DataFrame``\s, cached as it is identical for every solve/scan point (and
+    ~half the ``DataFrame`` construction cost), and returned as a shallow copy
+    so that mutations of e.g. ``index.names`` on output ``DataFrame``\s don't
+    propagate between them (as the cached object is otherwise shared).
+    """
+    return _cached_conc_multiindex(names, charges).copy(deep=False)
+
+
 class DefectThermodynamics(MSONable):
     """
     Class for analysing the calculated thermodynamics of defects in solids.
-    Similar to a ``pymatgen`` ``PhaseDiagram`` object, allowing the analysis of
+    Similar to a ``pymatgen`` |PhaseDiagram| object, allowing the analysis of
     formation energies as functions of Fermi level and chemical potentials
     (i.e. defect formation energy / transition level diagrams), charge
     transition levels, defect/carrier concentrations as functions of
@@ -630,7 +849,11 @@ class DefectThermodynamics(MSONable):
         f) doping analysis,
         g) ...
 
-    Note that ``DefectThermodynamics`` objects can be used to initialise the
+    Key attributes: :attr:`defect_entries`, :attr:`chempots`, :attr:`el_refs`,
+    :attr:`vbm`, :attr:`band_gap`, :attr:`dist_tol`, :attr:`bulk_dos` and
+    :attr:`transition_level_map`.
+
+    Note that |DefectThermodynamics| objects can be used to initialise the
     ``FermiSolver`` class in this module, which implements a number of
     convenience methods for thermodynamic analyses; such as scanning over
     temperatures, chemical potentials, effective dopant concentrations etc,
@@ -643,6 +866,13 @@ class DefectThermodynamics(MSONable):
     states upon quenching.
     """
 
+    # attributes set in ``_parse_transition_levels`` (called from ``__init__``); annotated here so their
+    # types can be determined when accessed externally:
+    transition_level_map: dict[str, dict[float, list[int]]]
+    all_entries: dict[str, list[DefectEntry]]
+    stable_entries: dict[str, list[DefectEntry]]
+    defect_charge_map: dict[str, list[int]]
+
     def __init__(
         self,
         defect_entries: dict[str, DefectEntry] | list[DefectEntry],
@@ -654,23 +884,24 @@ class DefectThermodynamics(MSONable):
         check_compatibility: bool = True,
         bulk_dos: FermiDos | None = None,
         skip_dos_check: bool = False,
+        calculator: str = "vasp",
     ):
         r"""
-        Create a ``DefectThermodynamics`` object, which can be used to analyse
+        Create a |DefectThermodynamics| object, which can be used to analyse
         the calculated thermodynamics of defects in solids (formation energies,
         transition levels, concentrations etc.).
 
         Usually initialised using
         ``DefectsParser.get_defect_thermodynamics()``, but can also be
-        initialised with a list or dict of ``DefectEntry`` objects (e.g. from
-        ``DefectsParser.defect_dict``).
+        initialised with a list or dict of |DefectEntry| objects (e.g. from
+        :attr:`doped.analysis.DefectsParser.defect_dict`).
 
         Note that the ``DefectEntry.name`` attributes are used to label the
         defects in plots.
 
         Args:
-            defect_entries (dict[str, DefectEntry] or list[DefectEntry]):
-                A dict or list of ``DefectEntry`` objects. If a
+            defect_entries (dict[str, |DefectEntry|] or list[|DefectEntry|]):
+                A dict or list of |DefectEntry| objects. If a
                 ``DefectEntry.name`` attribute is not defined or does not end
                 with the charge state (as ``..._{charge state}``), then the
                 entry will be renamed with the ``doped`` default name.
@@ -688,12 +919,12 @@ class DefectThermodynamics(MSONable):
                 for a single limit, in the format:
                 ``{element symbol: chemical potential}``.
                 If manually specifying chemical potentials this way, you can
-                set the ``el_refs`` option with the DFT reference energies of
-                the elemental phases in order to show the formal (relative)
+                set the ``el_refs`` option with the (QM/DFT) reference energies
+                of the elemental phases in order to show the formal (relative)
                 chemical potentials above the formation energy plot, in which
                 case it is the formal chemical potentials (i.e. relative to
                 the elemental references) that should be given here, otherwise
-                the absolute (DFT) chemical potentials should be given.
+                the absolute (QM/DFT) chemical potentials should be given.
 
                 If ``None`` (default), sets all chemical potentials to zero.
                 Chemical potentials can also be supplied later in each analysis
@@ -717,8 +948,8 @@ class DefectThermodynamics(MSONable):
                 VBM eigenvalue to use as Fermi level reference point for
                 analysis. If ``None`` (default), will use ``"vbm"`` from the
                 ``calculation_metadata`` dict attributes of the parsed
-                ``DefectEntry`` objects, which by default is taken from the
-                bulk supercell VBM (unless ``bulk_band_gap_vr`` is set during
+                |DefectEntry| objects, which by default is taken from the
+                bulk supercell VBM (unless ``bulk_band_gap_outputs`` is set during
                 defect parsing). Note that ``vbm`` should only affect the
                 reference for the Fermi level values output by ``doped`` (as
                 this VBM eigenvalue is used as the zero reference), thus
@@ -728,29 +959,30 @@ class DefectThermodynamics(MSONable):
             band_gap (float):
                 Band gap of the host, to use for analysis. If ``None``
                 (default), will use "band_gap" from the
-                ``calculation_metadata`` dict attributes of the ``DefectEntry``
+                ``calculation_metadata`` dict attributes of the |DefectEntry|
                 objects in ``defect_entries``.
             dist_tol (float):
-                Distance threshold (in Å) to use for clustering (equivalent)
+                Distance threshold (in Å) to use for clustering (equivalent)
                 defect sites (for plotting, transition level analysis and
-                defect concentration calculations; see ``plot()`` and
-                ``get_fermi_level_and_concentrations()`` for more information).
-                See the ``dist_tol`` attribute, ``group_defects_by_distance()``
-                and ``group_defects_by_type_and_distance()`` functions for more
+                defect concentration calculations; see :meth:`plot` and
+                :meth:`get_fermi_level_and_concentrations` for more
+                information). See the :attr:`dist_tol` attribute,
+                :func:`group_defects_by_distance` and
+                :func:`group_defects_by_type_and_distance` functions for more
                 information on clustering strategies --
-                ``self.clustered_defect_entries`` and/or
-                ``self.clustered_defect_entries_by_type`` can also be
-                manually set with these functions for greater control.
+                :attr:`clustered_defect_entries` and/or
+                :attr:`clustered_defect_entries_by_type` can also be manually
+                set with these functions for greater control.
                 (Default: 1.5)
             check_compatibility (bool):
                 Whether to check the compatibility of the bulk entry for each
                 defect entry (i.e. that all reference bulk energies are the
                 same). Default is ``True``.
-            bulk_dos (FermiDos or Vasprun or PathLike):
+            bulk_dos (FermiDos or |Vasprun| or PathLike):
                 ``pymatgen`` ``FermiDos`` for the bulk electronic density of
                 states (DOS), for calculating Fermi level positions and
                 defect/carrier concentrations. Alternatively, can be a
-                ``pymatgen`` ``Vasprun`` object or path to the
+                ``pymatgen`` |Vasprun| object or path to the
                 ``vasprun.xml(.gz)`` output of a bulk DOS calculation in VASP.
                 Can also provide later in ``get_equilibrium_fermi_level()``,
                 ``get_fermi_level_and_concentrations`` etc., or set using
@@ -764,34 +996,25 @@ class DefectThermodynamics(MSONable):
                 ``NEDOS`` (>3000) and ``ISMEAR = -5`` (tetrahedron smearing)
                 are recommended for best convergence (wrt `k`-point sampling)
                 in VASP. Consistent functional settings should be used for the
-                bulk DOS and defect supercell calculations. See
-                https://doped.readthedocs.io/en/latest/Tips.html#density-of-states-dos-calculations
-                (Default: None)
+                bulk DOS and defect supercell calculations. See the
+                |DOS Calculations| tips section. (Default: None)
             skip_dos_check (bool):
                 Whether to skip the warning about the DOS VBM differing from
                 the defect entries VBM by >0.05 eV. Should only be used when
                 the reason for this difference is known/acceptable. Default is
                 ``False`` (don't skip check).
+            calculator (str):
+                Name of the calculator used for the bulk DOS calculation
+                (matching a ``doped.io.<calculator>`` parsing backend), used
+                when ``bulk_dos`` is given as a path or calculator-native
+                object needing parsing. Not needed if ``bulk_dos`` is supplied
+                as a ``FermiDos``. Default: "vasp".
 
         Key Attributes:
-            defect_entries (dict[str, DefectEntry]):
-                Dict of ``DefectEntry`` objects included in the
-                ``DefectThermodynamics`` set, with their names as keys.
-            chempots (dict):
-                Dictionary of chemical potentials to use for calculating the
-                defect formation energies (and hence concentrations etc.), in
-                the ``doped`` format.
-            el_refs (dict):
-                Dictionary of elemental reference energies for the chemical
-                potentials.
             vbm (float):
                 VBM energy to use as Fermi level reference point for analysis.
             band_gap (float):
                 Band gap of the host, to use for analysis.
-            dist_tol (float):
-                Distance threshold (in Å) to use for clustering (equivalent)
-                defect sites (for plotting, transition level analysis and
-                defect concentration calculations).
             transition_levels (dict):
                 Dictionary of charge transition levels for each defect entry.
                 (e.g. ``{defect_name: {charge: transition_level}}``).
@@ -801,21 +1024,21 @@ class DefectThermodynamics(MSONable):
                 same).
             bulk_formula (str):
                 The reduced formula of the bulk structure (e.g. "CdTe").
-            bulk_dos (FermiDos):
-                ``pymatgen`` ``FermiDos`` for the bulk electronic density of
-                states (DOS), used for calculating Fermi level positions and
-                defect/carrier concentrations.
             skip_dos_check (bool):
                 Whether to skip the warning about the DOS VBM differing from
                 the defect entries VBM by >0.05 eV. Should only be used when
                 the reason for this difference is known/acceptable.
-            clustered_defect_entries (dict[int, set[DefectEntry]]):
+            calculator (str):
+                Name of the calculator used for the bulk DOS calculation, used
+                to parse ``bulk_dos`` inputs which are paths / calculator-native
+                objects.
+            clustered_defect_entries (dict[int, set[|DefectEntry|]]):
                 Dictionary of defect entries clustered according to the
                 ``dist_tol`` distance tolerance (between symmetry-equivalent
                 sites). This is used to identify defects which occupy similar
                 sites, which is then used in defect concentration calculations
                 for determining site competition.
-            clustered_defect_entries_by_type (dict[str, dict[int, set[DefectEntry]]]):
+            clustered_defect_entries_by_type (dict[str, dict[int, set[|DefectEntry|]]]):
                 Dictionary of defect entries clustered according to the
                 ``dist_tol`` distance tolerance (between symmetry-equivalent
                 sites), grouped by defect type (i.e. simple defect name, e.g.
@@ -834,13 +1057,7 @@ class DefectThermodynamics(MSONable):
         if isinstance(defect_entries, list):
             defect_entries = {entry.name: entry for entry in defect_entries}
 
-        self._defect_entries = defect_entries
-        self._chempots, self._el_refs = _parse_chempots(chempots, el_refs, update_el_refs=True)
-        self._dist_tol = dist_tol
-        self.check_compatibility = check_compatibility
-        self.skip_dos_check = skip_dos_check
-
-        # get and check VBM/bandgap values:
+        # get and check VBM/bandgap values first; used in defect entry setting
         def _raise_VBM_band_gap_value_error(vals, type="VBM"):
             raise ValueError(
                 f"{type} values for defects in `defect_dict` do not match within 0.05 eV of each other, "
@@ -853,41 +1070,52 @@ class DefectThermodynamics(MSONable):
         self.vbm = vbm
         self.band_gap = band_gap
         if self.vbm is None or self.band_gap is None:
-            vbm_vals = [
-                defect_entry.calculation_metadata.get("vbm")
-                for defect_entry in self.defect_entries.values()
+            vbm_vals: list[float] = [
+                defect_entry.calculation_metadata["vbm"]
+                for defect_entry in defect_entries.values()
+                if defect_entry.calculation_metadata.get("vbm") is not None
             ]
-            vbm_vals = [vbm for vbm in vbm_vals if vbm is not None]
-            band_gap_vals = [
-                defect_entry.calculation_metadata.get(
-                    "band_gap", defect_entry.calculation_metadata.get("gap")
+            band_gap_vals: list[float] = [
+                val
+                for defect_entry in defect_entries.values()
+                for val in (
+                    defect_entry.calculation_metadata.get("band_gap"),
+                    defect_entry.calculation_metadata.get("gap"),
                 )
-                for defect_entry in self.defect_entries.values()
+                if val is not None
             ]
-            band_gap_vals = [band_gap for band_gap in band_gap_vals if band_gap is not None]
 
             # get the max difference in VBM & band_gap vals:
-            if vbm_vals and max(vbm_vals) - min(vbm_vals) > 0.05 and self.vbm is None:
-                _raise_VBM_band_gap_value_error(vbm_vals, type="VBM")
-            elif vbm_vals and self.vbm is None:
-                self.vbm = vbm_vals[0]
+            if vbm_vals and self.vbm is None:
+                if max(vbm_vals) - min(vbm_vals) > 0.05:
+                    _raise_VBM_band_gap_value_error(vbm_vals, type="VBM")
+                self.vbm = next(iter(vbm_vals))
 
-            if band_gap_vals and max(band_gap_vals) - min(band_gap_vals) > 0.05 and self.band_gap is None:
-                _raise_VBM_band_gap_value_error(band_gap_vals, type="band_gap")
-            elif band_gap_vals and self.band_gap is None:
-                self.band_gap = band_gap_vals[0]
+            if band_gap_vals and self.band_gap is None:
+                if max(band_gap_vals) - min(band_gap_vals) > 0.05:
+                    _raise_VBM_band_gap_value_error(band_gap_vals, type="band_gap")
+                self.band_gap = next(iter(band_gap_vals))
 
-        for i, name in [(self.vbm, "VBM eigenvalue"), (self.band_gap, "band gap value")]:
-            if i is None:
-                raise ValueError(
-                    f"No {name} was supplied or able to be parsed from the defect entries "
-                    f"(calculation_metadata attributes). Please specify the {name} in the function input."
-                )
+        if self.vbm is None or self.band_gap is None:
+            name = "VBM eigenvalue" if self.vbm is None else "band gap value"
+            raise ValueError(
+                f"No {name} was supplied or able to be parsed from the defect entries "
+                f"(calculation_metadata attributes). Please specify the {name} in the function input."
+            )
+        self.vbm, self.band_gap = float(self.vbm), float(self.band_gap)  # ensure float (not int, e.g. 0)
 
+        # all required to be set before parsing defect entries:
+        self.check_compatibility = check_compatibility
+        self._chempots, self._el_refs = _parse_chempots(chempots, el_refs, update_el_refs=True)
+        self._dist_tol = dist_tol
+
+        # defect_entries setter runs ``self._sort_parse_and_check_entries()``, to order entries for
+        # deterministic behaviour; particularly important for plotting and tabulation
+        self.defect_entries = defect_entries
+
+        self.skip_dos_check = skip_dos_check
+        self.calculator = calculator
         self.bulk_dos = bulk_dos  # use setter method, needs to be after setting VBM
-
-        # order entries for deterministic behaviour (particularly for plotting)
-        self._sort_parse_and_check_entries()
 
         bulk_entry = next(iter(self.defect_entries.values())).bulk_entry
         if bulk_entry is not None:
@@ -897,7 +1125,7 @@ class DefectThermodynamics(MSONable):
         else:
             self.bulk_formula = None
 
-    def _sort_parse_and_check_entries(self):
+    def _sort_parse_and_check_entries(self) -> None:
         """
         Sort the defect entries, parse the transition levels, and check the
         compatibility of the bulk entries (if ``self.check_compatibility`` is
@@ -906,9 +1134,12 @@ class DefectThermodynamics(MSONable):
         defect_entries_dict: dict[str, DefectEntry] = {}
         for entry in self.defect_entries.values():
             # rename defect entry names in dict if necessary ("_a", "_b"...)
-            entry_name, [
-                defect_entries_dict,
-            ] = _rename_key_and_dicts(
+            (
+                entry_name,
+                [
+                    defect_entries_dict,
+                ],
+            ) = _rename_key_and_dicts(
                 entry.name,
                 [
                     defect_entries_dict,
@@ -926,7 +1157,7 @@ class DefectThermodynamics(MSONable):
     def as_dict(self):
         """
         Returns:
-            JSON-serializable dict representation of ``DefectThermodynamics``.
+            JSON-serializable dict representation of |DefectThermodynamics|.
         """
         return {
             "@module": type(self).__module__,
@@ -941,19 +1172,20 @@ class DefectThermodynamics(MSONable):
             "bulk_formula": self.bulk_formula,
             "bulk_dos": self.bulk_dos,
             "skip_dos_check": self.skip_dos_check,
+            "calculator": self.calculator,
         }
 
     @classmethod
     def from_dict(cls, d):
         """
-        Reconstitute a ``DefectThermodynamics`` object from a dict
-        representation created using ``as_dict()``.
+        Reconstitute a |DefectThermodynamics| object from a dict representation
+        created using ``as_dict()``.
 
         Args:
-            d (dict): dict representation of ``DefectThermodynamics``.
+            d (dict): dict representation of |DefectThermodynamics|.
 
         Returns:
-            ``DefectThermodynamics`` object
+            |DefectThermodynamics| object
         """
         with warnings.catch_warnings():
             warnings.filterwarnings(
@@ -989,11 +1221,12 @@ class DefectThermodynamics(MSONable):
                     else d.get("bulk_dos")
                 ),
                 skip_dos_check=d.get("skip_dos_check", False),
+                calculator=d.get("calculator", "vasp"),
             )
 
     def to_json(self, filename: PathLike | None = None):
         """
-        Save the ``DefectThermodynamics`` object as a json file, which can be
+        Save the |DefectThermodynamics| object as a json file, which can be
         reloaded with the ``DefectThermodynamics.from_json()`` class method.
 
         Note that file extensions with ".gz" will be automatically compressed
@@ -1017,17 +1250,17 @@ class DefectThermodynamics(MSONable):
     @classmethod
     def from_json(cls, filename: PathLike):
         """
-        Load a ``DefectThermodynamics`` object from a json(.gz) file.
+        Load a |DefectThermodynamics| object from a json(.gz) file.
 
         Note that ``.json.gz`` files can be loaded directly.
 
         Args:
             filename (PathLike):
-                Filename of json file to load ``DefectThermodynamics``
+                Filename of json file to load |DefectThermodynamics|
                 object from.
 
         Returns:
-            ``DefectThermodynamics`` object
+            |DefectThermodynamics| object
         """
         return loadfn(filename)
 
@@ -1054,13 +1287,13 @@ class DefectThermodynamics(MSONable):
     def _parse_transition_levels(self, symprec: float = 0.1):
         r"""
         Parses the charge transition levels for defect entries in the
-        ``DefectThermodynamics`` object, and stores information about the
-        stable charge states, transition levels etc.
+        |DefectThermodynamics| object, and stores information about the stable
+        charge states, transition levels etc.
 
         Defect entries of the same type (e.g. ``Te_i``, ``v_Cd``) are grouped
         together (for plotting and transition level analysis) based on the
         minimum distance between (equivalent) defect sites, controlled by
-        ``dist_tol`` (1.5 Å by default), to distinguish between different
+        ``dist_tol`` (1.5 Å by default), to distinguish between different
         inequivalent sites. Each defect group is then named according to the
         most common name (without charge) for defects in that cluster, with
         shorter defect names (and lower energies) preferred if this is not a
@@ -1106,8 +1339,8 @@ class DefectThermodynamics(MSONable):
         # note that in general, we have chosen to favour ``entry.calculation_metadata.get("vbm")`` over
         # ``self.vbm`` for all calculations of formation energies / transition levels / concentrations.
         # These values should be the same, and we have warnings if they differ by too much,
-        # but in general the ``DefectEntry`` value should be the most reliable, as this is tied to its
-        # raw supercell energy difference from the chosen bulk cell for that ``DefectEntry``.
+        # but in general the |DefectEntry| value should be the most reliable, as this is tied to its
+        # raw supercell energy difference from the chosen bulk cell for that |DefectEntry|.
         # but we do use ``self.band_gap`` preferably as this only affects the plot ranges (rather than
         # formation energies)
 
@@ -1115,42 +1348,53 @@ class DefectThermodynamics(MSONable):
         # {VBM - 1, CBM + 1} eV for x (fermi level)
         min_y_lim = min(midgap_formation_energies) - 30
         max_y_lim = max(midgap_formation_energies) + 30
-        limits = [[-1, self.band_gap + 1], [min_y_lim, max_y_lim]]  # type: ignore
+        limits = [[-1, (self.band_gap or 0) + 1], [min_y_lim, max_y_lim]]
 
-        stable_entries: dict = {}
-        defect_charge_map: dict = {}
-        transition_level_map: dict = {}
-        all_entries: dict = {}  # similar format to stable_entries, but with all (incl unstable) entries
+        stable_entries: dict[str, list[DefectEntry]] = {}
+        defect_charge_map: dict[str, list[int]] = {}
+        transition_level_map: dict[str, dict[float, list[int]]] = {}
+        all_entries: dict[str, list[DefectEntry]] = {}  # same format as stable_entries, but incl unstable
 
-        try:
-            self.clustered_defect_entries: dict[int, set[DefectEntry]] | dict[str, set[DefectEntry]] = (
-                group_defects_by_distance(
-                    list(self.defect_entries.values()), dist_tol=self.dist_tol, symprec=symprec
-                )
-            )  # {cluster index: {DefectEntry, ...}}; dict[int, set[DefectEntry]]
-            self.clustered_defect_entries_by_type = group_defects_by_type_and_distance(
-                list(self.defect_entries.values()), dist_tol=self.dist_tol, symprec=symprec
-            )  # {simple defect name: {cluster index: {DefectEntry, ...}}};
-            # dict[str, dict[int, set[DefectEntry]]]
-
-        except Exception as e:
-            self.clustered_defect_entries = group_defects_by_name(
-                list(self.defect_entries.values())
-            )  # {defect name without charge: [DefectEntry,...]}; dict[str, set[DefectEntry]]
+        self.clustered_defect_entries: dict[int, set[DefectEntry]] | dict[str, set[DefectEntry]]
+        self.clustered_defect_entries_by_type: dict[str, Any]
+        if np.isinf(self.dist_tol):  # fast path: skip clustering and amalgamate by type (``Defect.name``)
+            # `only`, for clustered_defect_entries_by_type, and amalgamate all for clustered_defect_entries
+            self.clustered_defect_entries = {0: set(self.defect_entries.values())}
+            type_clusters: dict[str, set[DefectEntry]] = defaultdict(set)
+            for entry in self.defect_entries.values():
+                type_clusters[entry.defect.name].add(entry)
             self.clustered_defect_entries_by_type = {
-                entry.defect.name: defaultdict(set) for entry in self.defect_entries.values()
-            }  # {simple defect name: {defect name without charge: {DefectEntry, ...}}};
-            # dict[str, dict[str, set[DefectEntry]]]
-            for defect_name_wout_charge, defect_entry_set in self.clustered_defect_entries.items():
-                self.clustered_defect_entries_by_type[next(iter(defect_entry_set)).defect.name][
-                    defect_name_wout_charge  # type: ignore
-                ] = defect_entry_set
+                defect_type: {0: entry_set} for defect_type, entry_set in type_clusters.items()
+            }
+        else:  # site clustering:
+            try:
+                self.clustered_defect_entries = group_defects_by_distance(
+                    list(self.defect_entries.values()), dist_tol=self.dist_tol, symprec=symprec
+                )  # {cluster index: {DefectEntry, ...}}; dict[int, set[DefectEntry]]
+                # inner key is a cluster index (int) here, but a defect name (str) in the fallback below:
+                self.clustered_defect_entries_by_type = group_defects_by_type_and_distance(
+                    list(self.defect_entries.values()), dist_tol=self.dist_tol, symprec=symprec
+                )  # {simple defect name: {cluster index: {DefectEntry, ...}}};
+                # dict[str, dict[int, set[DefectEntry]]]
 
-            warnings.warn(
-                f"Grouping (inequivalent) defects by distance failed with error: {e!r}"
-                f"\nGrouping by defect names (`DefectEntry.name`) instead."
-            )  # possibly different bulks (though this should be caught/warned about earlier), or not
-            # parsed with recent doped versions etc
+            except Exception as e:
+                self.clustered_defect_entries = group_defects_by_name(
+                    list(self.defect_entries.values())
+                )  # {defect name without charge: [DefectEntry,...]}; dict[str, set[DefectEntry]]
+                self.clustered_defect_entries_by_type = {
+                    entry.defect.name: defaultdict(set) for entry in self.defect_entries.values()
+                }  # {simple defect name: {defect name without charge: {DefectEntry, ...}}};
+                # dict[str, dict[str, set[DefectEntry]]]
+                for defect_name_wout_charge, defect_entry_set in self.clustered_defect_entries.items():
+                    self.clustered_defect_entries_by_type[next(iter(defect_entry_set)).defect.name][
+                        defect_name_wout_charge
+                    ] = defect_entry_set
+
+                warnings.warn(
+                    f"Grouping (inequivalent) defects by distance failed with error: {e!r}"
+                    f"\nGrouping by defect names (`DefectEntry.name`) instead."
+                )  # possibly different bulks (though this should be caught/warned about earlier), or not
+                # parsed with recent doped versions etc
 
         grouped_entries_list: list[list[DefectEntry]] = list(
             chain(*map(methodcaller("values"), self.clustered_defect_entries_by_type.values()))
@@ -1173,8 +1417,9 @@ class DefectThermodynamics(MSONable):
                         -1.0
                         * (
                             entry.get_ediff()
-                            + entry.charge_state * entry.calculation_metadata.get("vbm", self.vbm)
-                        ),  # type: ignore
+                            + entry.charge_state
+                            * float(entry.calculation_metadata.get("vbm", self.vbm or 0))
+                        ),
                     ]
                     for entry in sorted_defect_entries
                 ]
@@ -1187,7 +1432,7 @@ class DefectThermodynamics(MSONable):
                 [0, 1, -1 * limits[1][1]],
             ]
             hs_hyperplanes = np.vstack([hyperplanes, border_hyperplanes])
-            interior_point = [self.band_gap / 2, min(midgap_formation_energies) - 1.0]  # type: ignore
+            interior_point = [(self.band_gap or 0) / 2, min(midgap_formation_energies) - 1.0]
             hs_ints = HalfspaceIntersection(hs_hyperplanes, np.array(interior_point))
 
             # Group the intersections and corresponding facets
@@ -1203,7 +1448,11 @@ class DefectThermodynamics(MSONable):
                 ints_and_facets_filter, key=lambda int_and_facet: int_and_facet[0][0]
             )
 
-            defect_name_wout_charge = name_defect_cluster(sorted_defect_entries)
+            defect_name_wout_charge = (
+                sorted_defect_entries[0].defect.name
+                if np.isinf(self.dist_tol)  # plain type w/dist_tol=inf
+                else name_defect_cluster(sorted_defect_entries)
+            )
             defect_name_wout_charge, output_dicts = _rename_key_and_dicts(
                 defect_name_wout_charge,
                 [transition_level_map, all_entries, stable_entries, defect_charge_map],
@@ -1301,7 +1550,7 @@ class DefectThermodynamics(MSONable):
     def _map_sort_func(self, name_wout_charge):
         """
         Convenience sorting function for dictionaries in and outputs from
-        ``DefectThermodynamics``.
+        |DefectThermodynamics|.
         """
         for i in range(name_wout_charge.count("_") + 1):  # number of underscores in name
             split_name = name_wout_charge.rsplit("_", i)[0]
@@ -1315,87 +1564,70 @@ class DefectThermodynamics(MSONable):
     def _check_bulk_compatibility(self):
         """
         Helper function to quickly check if all entries have compatible bulk
-        calculation settings, by checking that the energy of
-        ``defect_entry.bulk_entry`` is the same for all defect entries.
+        calculation settings, by checking that the bulk energy per atom is the
+        same for all defect entries.
 
         By proxy checks that same bulk/defect calculation settings were used in
         all cases, from each bulk/defect combination already being checked when
         parsing. This is to catch any cases where defects may have been parsed
-        separately and combined (rather than altogether with DefectsParser,
+        separately and combined (rather than altogether with |DefectsParser|,
         which ensures the same bulk in each case), and where a different bulk
         reference calculation was (mistakenly) used.
+
+        In some cases, mismatches here are ok -- e.g. if SOC is known to be
+        important for just one defect state, so one uses a SOC bulk reference
+        for this state but not for the others, but this is expected to be a
+        rare use case.
         """
-        bulk_energies = [entry.bulk_entry.energy for entry in self.defect_entries.values()]
-        if max(bulk_energies) - min(bulk_energies) > 0.02:  # 0.02 eV tolerance
+        bulk_energies_per_atom = [
+            entry.bulk_entry.energy / entry.bulk_entry.composition.num_atoms
+            for entry in self.defect_entries.values()
+        ]
+        if max(bulk_energies_per_atom) - min(bulk_energies_per_atom) > 0.001:  # 1 meV/atom tolerance
             warnings.warn(
-                f"Note that not all defects in `defect_entries` have the same reference bulk energy (bulk "
-                f"supercell calculation at `bulk_path` when parsing), with energies differing by >0.02 "
-                f"eV. This can lead to inaccuracies in predicted formation energies! The bulk energies of "
-                f"defect entries in `defect_entries` are:\n"
-                f"{[(name, entry.bulk_entry.energy) for name, entry in self.defect_entries.items()]}\n"
-                f"You can suppress this warning by setting `DefectThermodynamics.check_compatibility = "
-                f"False`."
+                f"Note that not all defects in `defect_entries` have the same reference bulk energy per "
+                f"atom, with energies differing by >1 meV/atom. This may be intentional (e.g. if "
+                f"combining SOC and non-SOC defect/bulk calculations), but otherwise can lead to "
+                f"inaccuracies in predicted formation energies if mixing of inequivalent bulk references "
+                f"is unintendend! The bulk energies per atom of defect entries in `defect_entries` are:\n"
+                f"{list(zip(self.defect_entries.keys(), bulk_energies_per_atom, strict=False))}\n"
+                f"You can suppress this warning by setting "
+                f"``DefectThermodynamics.check_compatibility = False``."
             )
 
-    def _check_bulk_defects_compatibility(self):
+    def _get_bulk_comp_and_energy_per_atom_mode_values(self) -> tuple[Composition, float]:
         """
-        Helper function to quickly check if all entries have compatible
-        defect/bulk calculation settings.
+        Helper function to get the mode values of the bulk composition and
+        energy per atom for the defect entries in this |DefectThermodynamics|
+        object.
 
-        Currently not used, as the bulk/defect compatibility is checked when
-        parsing, and the compatibility across bulk calculations is checked with
-        ``_check_bulk_compatibility()``.
+        Returns:
+            tuple:
+                The mode values of the bulk composition and energy per atom for
+                the defect entries in this |DefectThermodynamics| object, as a
+                tuple of (bulk_comp, bulk_energy_per_atom).
         """
-        # check each defect entry against its own bulk, and also check each bulk against each other
-        reference_defect_entry = next(iter(self.defect_entries.values()))
-        reference_run_metadata = reference_defect_entry.calculation_metadata["run_metadata"]
-        for defect_entry in self.defect_entries.values():
-            with warnings.catch_warnings(record=True) as captured_warnings:
-                run_metadata = defect_entry.calculation_metadata["run_metadata"]
-                # compare defect and bulk:
-                _compare_incar_tags(run_metadata["bulk_incar"], run_metadata["defect_incar"])
-                _compare_potcar_symbols(
-                    run_metadata["bulk_potcar_symbols"], run_metadata["defect_potcar_symbols"]
-                )
-                _compare_kpoints(
-                    run_metadata["bulk_actual_kpoints"],
-                    run_metadata["defect_actual_kpoints"],
-                    run_metadata["bulk_kpoints"],
-                    run_metadata["defect_kpoints"],
-                )
+        bulk_comps: list[Composition] = []
+        bulk_energies_per_atom: list[float] = []
+        for entry in self._defect_entries.values():
+            bulk = entry.bulk_entry
+            comp = bulk.composition
+            bulk_comps.append(comp)
+            bulk_energies_per_atom.append(bulk.energy / comp.num_atoms)
 
-                # compare bulk and reference bulk:
-                _compare_incar_tags(
-                    reference_run_metadata["bulk_incar"],
-                    run_metadata["bulk_incar"],
-                    defect_name=f"other bulk (for {reference_defect_entry.name})",
-                )
-                _compare_potcar_symbols(
-                    reference_run_metadata["bulk_potcar_symbols"],
-                    run_metadata["bulk_potcar_symbols"],
-                    defect_name=f"other bulk (for {reference_defect_entry.name})",
-                )
-                _compare_kpoints(
-                    reference_run_metadata["bulk_actual_kpoints"],
-                    run_metadata["defect_actual_kpoints"],
-                    reference_run_metadata["bulk_kpoints"],
-                    run_metadata["defect_kpoints"],
-                    defect_name=f"other bulk (for {reference_defect_entry.name})",
-                )
-
-            if captured_warnings:
-                concatenated_warnings = "\n".join(str(warning.message) for warning in captured_warnings)
-                warnings.warn(
-                    f"Incompatible defect/bulk calculation settings detected for defect "
-                    f"{defect_entry.name}: \n{concatenated_warnings}"
-                )
+        return statistics.mode(bulk_comps), statistics.mode(bulk_energies_per_atom)
 
     def _check_bulk_chempots_compatibility(self, chempots: dict | None = None):
         r"""
         Helper function to quickly check if the supplied chemical potentials
         dictionary matches the bulk supercell used for the defect calculations,
-        by comparing the raw energies (from the bulk supercell calculation, and
-        that corresponding to the chemical potentials supplied).
+        by comparing the raw energies per atom (from the bulk supercell
+        calculation, and that of the chemical potentials supplied).
+
+        In some cases, mismatches here are ok -- e.g. if SOC is used for a
+        defect state but not for the chemical potentials (for a well-founded
+        reason, in most cases the same settings should be used;
+        https://doi.org/10.1038/s41578-025-00879-y).
 
         Args:
             chempots (dict, optional):
@@ -1420,24 +1652,28 @@ class DefectThermodynamics(MSONable):
         if chempots is None and self.chempots is None:
             return
 
-        bulk_entry = next(entry.bulk_entry for entry in self.defect_entries.values())
-        bulk_supercell_energy_per_atom = bulk_entry.energy / bulk_entry.composition.num_atoms
+        if not hasattr(self, "_bulk_comp_mode") or not hasattr(self, "_bulk_energy_per_atom_mode"):
+            self._bulk_comp_mode, self._bulk_energy_per_atom_mode = (
+                self._get_bulk_comp_and_energy_per_atom_mode_values()
+            )
+
         bulk_chempot_energy_per_atom = (
-            raw_energy_from_chempots(bulk_entry.composition, chempots or self.chempots)
-            / bulk_entry.composition.num_atoms
+            raw_energy_from_chempots(self._bulk_comp_mode, chempots or self.chempots)
+            / self._bulk_comp_mode.num_atoms
         )
 
-        if abs(bulk_supercell_energy_per_atom - bulk_chempot_energy_per_atom) > 0.025:
+        if abs(self._bulk_energy_per_atom_mode - bulk_chempot_energy_per_atom) > 0.025:
             warnings.warn(  # 0.05 eV intrinsic defect formation energy error tolerance, taking per-atom
                 # chempot error and multiplying by 2 to account for how this would affect antisite
                 # formation energies (extreme case)
-                f"Note that the raw (DFT) energy of the bulk supercell calculation ("
-                f"{bulk_supercell_energy_per_atom:.2f} eV/atom) differs from that expected from the "
+                f"Note that the raw (DFT) energy of the bulk supercell calculation "
+                f"({self._bulk_energy_per_atom_mode:.2f} eV/atom) differs from that expected from the "
                 f"supplied chemical potentials ({bulk_chempot_energy_per_atom:.2f} eV/atom) by >0.025 eV. "
-                f"This will likely give inaccuracies of similar magnitude in the predicted formation "
-                f"energies! \n"
-                f"You can suppress this warning by setting `DefectThermodynamics.check_compatibility = "
-                f"False`."
+                f"In some rare cases this might be expected (if intentionally using different defect / "
+                f"chemical potential settings for well-founded reasons), but otherwise will give "
+                f"inaccuracies of similar magnitude in the predicted formation energies!"
+                f"\nYou can suppress this warning by setting "
+                f"``DefectThermodynamics.check_compatibility = False``."
             )
 
     def add_entries(
@@ -1446,15 +1682,15 @@ class DefectThermodynamics(MSONable):
         check_compatibility: bool = True,
     ):
         """
-        Add additional defect entries to the ``DefectThermodynamics`` object.
+        Add additional defect entries to the |DefectThermodynamics| object.
 
         Args:
-            defect_entries ({str: DefectEntry} or [DefectEntry]):
-                A dict or list of ``DefectEntry`` objects, to add to the
-                ``DefectThermodynamics.defect_entries`` dict. If a
-                ``DefectEntry.name`` attribute is not defined or does not end
-                with the charge state (as ``..._{charge state}``), then the
-                entry will be renamed with the ``doped`` default name.
+            defect_entries ({str: |DefectEntry|} or [|DefectEntry|]):
+                A dict or list of |DefectEntry| objects, to add to the
+                :attr:`defect_entries` dict. If a ``DefectEntry.name``
+                attribute is not defined or does not end with the charge state
+                (as ``..._{charge state}``), then the entry will be renamed
+                with the ``doped`` default name.
             check_compatibility (bool):
                 Whether to check the compatibility of the bulk entry for each
                 defect entry (i.e. that all reference bulk energies are the
@@ -1469,32 +1705,42 @@ class DefectThermodynamics(MSONable):
         if isinstance(defect_entries, list):  # append 'pre_formatting' so we don't overwrite any existing
             defect_entries = {f"{entry.name}_pre_formatting": entry for entry in defect_entries}
 
-        self._defect_entries.update(defect_entries)  # add new entries and format names
-        self._sort_parse_and_check_entries()
+        self.defect_entries = {**self._defect_entries, **defect_entries}  # add new entries and format
 
     @property
     def defect_entries(self):
         """
-        Get the dict of parsed ``DefectEntry`` objects in the
-        ``DefectThermodynamics`` analysis object.
+        Dict of parsed |DefectEntry| objects in the |DefectThermodynamics| set,
+        with their names as keys.
         """
         return self._defect_entries
 
     @defect_entries.setter
     def defect_entries(self, input_defect_entries):
         r"""
-        Set the dict of parsed ``DefectEntry``\s to include in the
-        ``DefectThermodynamics`` object, and reparse the thermodynamic
+        Set the dict of parsed |DefectEntry|\s to include in the
+        |DefectThermodynamics| object, and reparse the thermodynamic
         information (transition levels etc).
         """
         self._defect_entries = input_defect_entries
+        if self.check_compatibility:
+            # in ``_check_bulk_chempots_compatibility`` we compare the bulk energy per atom using the mode
+            # (most common) value of bulk composition across defect entries. ``statistics.mode`` is costly
+            # when run many times for many entries, so we cache the result, and only update when
+            # ``defect_entries`` is updated (and ``self.check_compatibility`` is ``True``, such that
+            # ``_check_bulk_chempots_compatibility()`` will be called):
+            self._bulk_comp_mode, self._bulk_energy_per_atom_mode = (
+                self._get_bulk_comp_and_energy_per_atom_mode_values()
+            )
+
         self._sort_parse_and_check_entries()
 
     @property
     def chempots(self):
         r"""
-        Get the chemical potentials dictionary used for calculating the defect
-        formation energies.
+        Dictionary of chemical potentials to use for calculating the defect
+        formation energies (and hence concentrations etc.), in the ``doped``
+        format.
 
         ``chempots`` is a dictionary of chemical potentials to use for
         calculating the defect formation energies, in the form of:
@@ -1521,20 +1767,19 @@ class DefectThermodynamics(MSONable):
         chosen using the ``limits`` argument.
 
         Alternatively this can be a dictionary of chemical potentials for a
-        single limit, in the format:
-        ``{element symbol: chemical potential}``. If manually specifying
-        chemical potentials this way, you can set the ``el_refs`` option with
-        the DFT reference energies of the elemental phases in order to show the
-        formal (relative) chemical potentials above the formation energy plot,
-        in which case it is the formal chemical potentials (i.e. relative to
-        the elemental references) that should be given here, otherwise the
-        absolute (DFT) chemical potentials should be given.
+        single limit, in the format: ``{element symbol: chemical potential}``.
+        If manually specifying chemical potentials this way, you can set the
+        ``el_refs`` option with the DFT reference energies of the elemental
+        phases in order to show the formal (relative) chemical potentials above
+        the formation energy plot, in which case it is the formal chemical
+        potentials (i.e. relative to the elemental references) that should be
+        given here, otherwise the absolute (DFT) chemical potentials should be
+        given.
 
         If ``None`` (default), sets all formal chemical potentials (i.e.
         relative to the elemental reference energies in ``el_refs``) to zero.
         Chemical potentials can also be supplied later in each analysis
-        function.
-        (Default: None)
+        function. (Default: None)
         """
         if isinstance(input_chempots, dict) and "elemental_refs" in input_chempots:
             # doped chempot dict input, use its el_refs
@@ -1552,7 +1797,7 @@ class DefectThermodynamics(MSONable):
     @property
     def el_refs(self):
         """
-        Get the elemental reference energies for the chemical potentials.
+        Dictionary of elemental reference energies for the chemical potentials.
 
         This is in the form of a dictionary of elemental reference energies for
         the chemical potentials, as: ``{element symbol: reference energy}``.
@@ -1578,8 +1823,8 @@ class DefectThermodynamics(MSONable):
     @property
     def bulk_dos(self):
         """
-        Get the ``pymatgen``  ``FermiDos`` for the bulk electronic density of
-        states (DOS), for calculating Fermi level positions and defect/carrier
+        ``pymatgen``  ``FermiDos`` for the bulk electronic density of states
+        (DOS), used for calculating Fermi level positions and defect/carrier
         concentrations, if set.
 
         Otherwise, returns ``None``.
@@ -1594,7 +1839,7 @@ class DefectThermodynamics(MSONable):
         concentrations.
 
         Should be a ``pymatgen`` ``FermiDos`` for the bulk electronic DOS, a
-        ``pymatgen`` ``Vasprun`` object or path to the  ``vasprun.xml(.gz)``
+        ``pymatgen`` |Vasprun| object or path to the  ``vasprun.xml(.gz)``
         output of a bulk DOS calculation in VASP. Can also be provided later
         when using ``get_equilibrium_fermi_level()``,
         ``get_fermi_level_and_concentrations`` etc.
@@ -1606,23 +1851,22 @@ class DefectThermodynamics(MSONable):
         ``ISMEAR = -5`` (tetrahedron smearing) are recommended for best
         convergence (wrt `k`-point sampling) in VASP. Consistent functional
         settings should be used for the bulk DOS and defect supercell
-        calculations. See
-        https://doped.readthedocs.io/en/latest/Tips.html#density-of-states-dos-calculations
+        calculations. See the |DOS Calculations| section.
         """
         self._bulk_dos = self._parse_fermi_dos(input_bulk_dos, skip_dos_check=self.skip_dos_check)
 
     @property
     def defect_names(self):
         """
-        List of names of defects in the ``DefectThermodynamics`` set.
+        List of names of defects in the |DefectThermodynamics| set.
         """
         return list(self.defect_charge_map.keys())
 
     @property
     def all_stable_entries(self):
         """
-        List all stable entries (defect + charge) in the
-        ``DefectThermodynamics`` set.
+        List all stable entries (defect + charge) in the |DefectThermodynamics|
+        set.
         """
         return list(chain.from_iterable(self.stable_entries.values()))
 
@@ -1630,14 +1874,14 @@ class DefectThermodynamics(MSONable):
     def all_unstable_entries(self):
         """
         List all unstable entries (defect + charge) in the
-        ``DefectThermodynamics`` set.
+        |DefectThermodynamics| set.
         """
         return [e for e in self.defect_entries.values() if e not in self.all_stable_entries]
 
     @property
     def unstable_entries(self):
         """
-        Dictionary of unstable entries in the ``DefectThermodynamics`` set, as
+        Dictionary of unstable entries in the |DefectThermodynamics| set, as
         ``{defect name without charge: [list of DefectEntry objects]}``.
         """
         return {
@@ -1648,24 +1892,28 @@ class DefectThermodynamics(MSONable):
     @property
     def dist_tol(self):
         r"""
-        Distance threshold (in Å) to use for clustering (equivalent) defect
+        Distance threshold (in Å) to use for clustering (equivalent) defect
         sites (for plotting, transition level analysis and defect concentration
-        calculations; see ``plot()`` and
-        ``get_fermi_level_and_concentrations()`` for more information). See
-        ``group_defects_by_distance()`` and
-        ``group_defects_by_type_and_distance()`` for more information on
-        clustering strategies -- ``self.clustered_defect_entries`` and/or
-        ``self.clustered_defect_entries_by_type`` can also be manually set with
+        calculations; see :meth:`plot` and
+        :meth:`get_fermi_level_and_concentrations` for more information). See
+        :func:`group_defects_by_distance` and
+        :func:`group_defects_by_type_and_distance` for more information on
+        clustering strategies -- :attr:`clustered_defect_entries` and/or
+        :attr:`clustered_defect_entries_by_type` can also be manually set with
         these functions for greater control.
 
-        With default settings, ``DefectEntry``\s `of the same type` and with
-        distances between equivalent defect sites less than ``dist_tol`` (1.5 Å
-        by default) are `mostly` grouped together. If a ``DefectEntry``\'s site
+        With default settings, |DefectEntry|\s `of the same type` and with
+        distances between equivalent defect sites less than ``dist_tol`` (1.5 Å
+        by default) are `mostly` grouped together. If a |DefectEntry|\'s site
         has a distance less than ``dist_tol`` to multiple sets of equivalent
         sites, then it should be matched to the one with the lowest minimum
         distance. Each defect group is then named according to the most common
         name (without charge) for defects in that cluster, with shorter defect
         names (and lower energies) preferred if this is not a unique choice.
+        Can be set to ``np.inf`` to amalgamate defects based on defect type
+        (``Defect.name``; e.g. ``Te_i``) with no consideration of distances --
+        also available as an ephemeral per-plot override via the ``dist_tol``
+        argument of ``plot()``.
 
         This is used to group together different defect entries (different
         charge states, and/or ground and metastable states (different spin or
@@ -1676,6 +1924,7 @@ class DefectThermodynamics(MSONable):
         defect type group is calculated at the annealing temperature, and then
         the equilibrium relative population of the constituent entries is
         recalculated at the quenched temperature.
+
         ``dist_tol`` is also used to cluster defects of `all types` when
         determining site competition in defect concentration calculations.
         """
@@ -1767,7 +2016,7 @@ class DefectThermodynamics(MSONable):
                   in ``chempots``.
                 - ``"X-rich"/"X-poor"`` where ``X`` is an element in the
                   system, in which case the most X-rich/poor limit will be used
-                  (e.g. "Li-rich").
+                  (e.g. "Li-rich") -- see |get_X_rich_poor_limit|.
                 - A key in the ``(self.)chempots["limits"]`` dictionary.
 
                 The latter two options can only be used if ``chempots`` is in
@@ -1790,10 +2039,10 @@ class DefectThermodynamics(MSONable):
             fermi_level (float):
                 Value corresponding to the electron chemical potential,
                 referenced to the VBM eigenvalue, which is taken from the
-                ``calculation_metadata`` dict attributes of ``DefectEntry``\s
+                ``calculation_metadata`` dict attributes of |DefectEntry|\s
                 in ``self.defect_entries`` if present, otherwise ``self.vbm``
                 -- which corresponds to the VBM of the `bulk supercell`
-                calculation by default, unless ``bulk_band_gap_vr`` is set
+                calculation by default, unless ``bulk_band_gap_outputs`` is set
                 during defect parsing).
                 If ``None`` (default), set to the mid-gap Fermi level (E_g/2).
             skip_formatting (bool):
@@ -1831,7 +2080,7 @@ class DefectThermodynamics(MSONable):
                 relative_chempots = limits_wrt_el_refs[limit]
                 if el_refs is None:
                     el_refs = (
-                        {el: 0 for el in relative_chempots}
+                        dict.fromkeys(relative_chempots, 0)
                         if chempots.get("elemental_refs") is None
                         else chempots["elemental_refs"]
                     )
@@ -1869,10 +2118,10 @@ class DefectThermodynamics(MSONable):
             fermi_level (float):
                 Value corresponding to the electron chemical potential,
                 referenced to the VBM eigenvalue, which is taken from the
-                ``calculation_metadata`` dict attributes of ``DefectEntry``\s
+                ``calculation_metadata`` dict attributes of |DefectEntry|\s
                 in ``self.defect_entries`` if present, otherwise ``self.vbm``
                 -- which corresponds to the VBM of the `bulk supercell`
-                calculation by default, unless ``bulk_band_gap_vr`` is set
+                calculation by default, unless ``bulk_band_gap_outputs`` is set
                 during defect parsing). If ``None`` (default), set to the
                 mid-gap Fermi level (E_g/2).
             skip_formatting (bool):
@@ -1884,61 +2133,42 @@ class DefectThermodynamics(MSONable):
             ``pandas`` ``DataFrame`` sorted by formation energy
         """
         table = []
+        abs_chempots = {el: energy + el_refs[el] for el, energy in relative_chempots.items()}
 
         for name, defect_entry in self.defect_entries.items():
-            row = [
-                name.rsplit("_", 1)[0],  # name without charge,
-                (
-                    defect_entry.charge_state
-                    if skip_formatting
-                    else f"{'+' if defect_entry.charge_state > 0 else ''}{defect_entry.charge_state}"
-                ),
-            ]
-            row += [defect_entry.get_ediff() - sum(defect_entry.corrections.values())]
-            row += [defect_entry.charge_state * defect_entry.calculation_metadata.get("vbm", self.vbm)]
-            row += [defect_entry.charge_state * fermi_level]
-            row += [defect_entry._get_chempot_term(el_refs) if any(el_refs.values()) else "N/A"]
-            row += [defect_entry._get_chempot_term(relative_chempots)]
-            row += [sum(defect_entry.corrections.values())]
-            dft_chempots = {el: energy + el_refs[el] for el, energy in relative_chempots.items()}
-            formation_energy = defect_entry.formation_energy(
-                chempots=dft_chempots,
-                fermi_level=fermi_level,
-                vbm=defect_entry.calculation_metadata.get("vbm", self.vbm),
-            )
-            row += [formation_energy]
-            row += [defect_entry.calculation_metadata.get("defect_path", "N/A")]
-            row += [
-                sum(
-                    [
+            charge = defect_entry.charge_state
+            vbm = defect_entry.calculation_metadata.get("vbm", self.vbm)
+            correction = sum(defect_entry.corrections.values())
+            table.append(
+                {
+                    "Defect": name.rsplit("_", 1)[0],  # name without charge
+                    "q": charge if skip_formatting else _signed_charge(charge),
+                    "ΔEʳᵃʷ": defect_entry.get_ediff() - correction,
+                    "qE_VBM": charge * vbm,
+                    "qE_F": charge * fermi_level,
+                    # ignore missing-elt chempot warnings (already warned in ``get_formation_energies``):
+                    "Σμ_ref": (
+                        defect_entry._get_chempot_term(el_refs, missing_elts_warning=False)
+                        if el_refs
+                        else "N/A"
+                    ),
+                    "Σμ_formal": defect_entry._get_chempot_term(
+                        relative_chempots, missing_elts_warning=False
+                    ),
+                    "E_corr": correction,
+                    "Eᶠᵒʳᵐ": defect_entry.formation_energy(
+                        chempots=abs_chempots, fermi_level=fermi_level, vbm=vbm, missing_elts_warning=False
+                    ),
+                    "Path": defect_entry.calculation_metadata.get("defect_path", "N/A"),
+                    "Δ[E_corr]": sum(
                         val
                         for key, val in defect_entry.corrections_metadata.items()
                         if "charge_correction_error" in key
-                    ]
-                )
-            ]
+                    ),
+                }
+            )
 
-            table.append(row)
-
-        formation_energy_df = pd.DataFrame(
-            table,
-            columns=[
-                "Defect",
-                "q",
-                "ΔEʳᵃʷ",
-                "qE_VBM",
-                "qE_F",
-                "Σμ_ref",
-                "Σμ_formal",
-                "E_corr",
-                "Eᶠᵒʳᵐ",
-                "Path",
-                "Δ[E_corr]",
-            ],
-        )
-
-        # round all floats to 3dp:
-        formation_energy_df = formation_energy_df.round(3)
+        formation_energy_df = pd.DataFrame(table).round(3)  # round all floats to 3 decimal places
         return formation_energy_df.set_index(["Defect", "q"])
 
     def get_formation_energy(
@@ -1950,17 +2180,17 @@ class DefectThermodynamics(MSONable):
         fermi_level: float | None = None,
     ) -> float:
         r"""
-        Compute the formation energy for a ``DefectEntry`` at a given chemical
+        Compute the formation energy for a |DefectEntry| at a given chemical
         potential limit and fermi_level. ``defect_entry`` can be a string of
-        the defect name, of the ``DefectEntry`` object itself.
+        the defect name, of the |DefectEntry| object itself.
 
         Args:
-            defect_entry (str or DefectEntry):
+            defect_entry (str or |DefectEntry|):
                 Either a string of the defect entry name (in
-                ``DefectThermodynamics.defect_entries``), or a ``DefectEntry``
-                object. If the defect name is given without the charge state,
-                then the formation energy of the lowest energy (stable) charge
-                state at the chosen Fermi level will be given.
+                :attr:`defect_entries`), or a |DefectEntry| object. If the
+                defect name is given without the charge state, then the
+                formation energy of the lowest energy (stable) charge state at
+                the chosen Fermi level will be given.
             chempots (dict):
                 Dictionary of chemical potentials to use for calculating the
                 defect formation energy. If ``None`` (default), will use
@@ -1992,7 +2222,7 @@ class DefectThermodynamics(MSONable):
                   chemical potential limit in the ``chempots`` dict.
                 - ``"X-rich"/"X-poor"`` where ``X`` is an element in the
                   system, in which case the most X-rich/poor limit will be used
-                  (e.g. "Li-rich").
+                  (e.g. "Li-rich") -- see |get_X_rich_poor_limit|.
                 - A key in the ``(self.)chempots["limits"]`` dictionary.
 
                 The latter two options can only be used if ``chempots`` is in
@@ -2078,32 +2308,97 @@ class DefectThermodynamics(MSONable):
             f"DefectThermodynamics.defect_entries, which have names:\n{list(self.defect_entries.keys())}"
         )
 
+    def _prepare_doping_scan(
+        self,
+        chempots: dict | None,
+        limit: str | None,
+        el_refs: dict | None,
+        n_points: int,
+        name: str,
+    ) -> tuple[dict, dict | None, list[tuple[str, dict | None]], dict]:
+        """
+        Common setup for ``get_dopability_limits`` / ``get_doping_windows``.
+
+        Validates ``chempots``/``el_refs``, builds the chemical-potential scan
+        points (vertex limits + optional interior grid), and the rich/poor
+        ``limit_dict`` for output labelling. ``name`` is inserted into the
+        error message raised when no chemical potentials are available.
+        """
+        chempots, el_refs = self._get_chempots(
+            chempots, el_refs
+        )  # returns ``self.chempots`` if ``chempots`` is ``None``
+        if chempots is None:
+            raise ValueError(
+                f"No chemical potentials supplied or present in "
+                f"DefectThermodynamics.chempots, so {name} cannot be calculated."
+            )
+        limit = _parse_limit(chempots, limit)
+        scan_points: list[tuple[str, dict | None]] = (
+            [(limit, None)] if limit is not None else _get_doping_scan_points(chempots, n_points=n_points)
+        )
+        try:
+            limit_dict = get_rich_poor_limit_dict(chempots)
+        except ValueError:
+            limit_dict = {}
+        return chempots, el_refs, scan_points, limit_dict
+
+    def _iter_scan_point_charged_entries(
+        self,
+        scan_points: list[tuple[str, dict | None]],
+        chempots: dict,
+    ) -> Iterator[tuple[str, dict, str | None, "DefectEntry"]]:
+        """
+        Yield ``(point_label, fe_chempots, fe_limit, entry)`` for each charged
+        stable defect entry at each chemical potential scan point.
+
+        For vertex points (``point_chempots is None``) the full ``chempots``
+        dict is passed along with the vertex label; for interior points a
+        single-limit ``{element: formal_chempot}`` dict is passed with
+        ``fe_limit=None``.
+        """
+        for point_label, point_chempots in scan_points:
+            fe_chempots = chempots if point_chempots is None else point_chempots
+            fe_limit = point_label if point_chempots is None else None
+            for entry in self.all_stable_entries:
+                if entry.charge_state == 0:
+                    continue
+                yield point_label, fe_chempots, fe_limit, entry
+
     def get_dopability_limits(
-        self, chempots: dict | None = None, limit: str | None = None, el_refs: dict | None = None
+        self,
+        chempots: dict | None = None,
+        limit: str | None = None,
+        el_refs: dict | None = None,
+        n_points: int = 100,
     ) -> pd.DataFrame:
         r"""
         Find the dopability limits of the defect system, searching over all
-        limits (chemical potential limits) in ``chempots`` and returning the
-        most p/n-type conditions, or for a given chemical potential limit (if
-        ``limit`` is set or ``chempots`` corresponds to a single chemical
-        potential limit; i.e. {element symbol: chemical potential}).
+        stable chemical potentials (as defined by ``chempots``) and returning
+        the most p/n-type conditions, or for a given chemical potential limit
+        (if ``limit`` is set or ``chempots`` corresponds to a single chemical
+        potential limit; i.e. ``{element symbol: chemical potential, ...}``).
 
         The dopability limites are defined by the (first) Fermi level positions
         at which defect formation energies become negative as the Fermi level
         moves towards/beyond the band edges, thus determining the maximum
-        possible Fermi level range upon doping for this chemical potential
-        limit.
+        possible Fermi level range upon doping for a given chemical potential.
 
         Note that the Fermi level positions are given relative to ``self.vbm``,
         which is the VBM eigenvalue of the bulk supercell calculation by
-        default, unless ``bulk_band_gap_vr`` is set during defect parsing.
+        default, unless ``bulk_band_gap_outputs`` is set during defect parsing.
 
-        This is computed by obtaining the formation energy for every stable
+        This is computed by obtaining the formation energies for every stable
         defect with non-zero charge, and then finding the highest Fermi level
         position at which a donor defect (positive charge) has zero formation
         energy (crosses the x-axis) -- giving the lower dopability limit, and
         the lowest Fermi level position at which an acceptor defect (negative
-        charge) has zero formation energy -- giving the upper dopability limit.
+        charge) has zero formation energy -- giving the upper dopability limit,
+        across accessible chemical potentials.
+
+        If the extrema occur at interior chemical potential points rather than
+        at the vertices (i.e. chemical potential limits), then 'Limit' name
+        used is ``'Interior (μ_X=...)'`` where ``(μ_X=...)`` are the chemical
+        potentials for that interior point.
 
         Args:
             chempots (dict):
@@ -2137,7 +2432,7 @@ class DefectThermodynamics(MSONable):
                   ``chempots`` is a single chemical potential limit.
                 - ``"X-rich"/"X-poor"`` where ``X`` is an element in the
                   system, in which case the most X-rich/poor limit will be used
-                  (e.g. "Li-rich").
+                  (e.g. "Li-rich") -- see |get_X_rich_poor_limit|.
                 - A key in the ``(self.)chempots["limits"]`` dictionary.
 
                 The latter two options can only be used if ``chempots`` is in
@@ -2156,6 +2451,16 @@ class DefectThermodynamics(MSONable):
                 the same input options) to set the default elemental reference
                 energies for all calculations.
                 (Default: None)
+            n_points (int):
+                Approximate number of interior chemical potential grid points
+                to scan (in addition to the chemical potential (vertex) limits)
+                to identify the optimal p/n-type conditions, as the extrema
+                (which are piecewise-linear concave/convex functions of the
+                chemical potentials) can, in complex cases, occur at interior
+                points rather than vertex limits. Set to ``0`` to only scan
+                over vertex limits (faster but less comprehensive). Ignored
+                if ``limit`` is given or there is only a single chemical
+                potential limit. Defaults to 100.
 
         Returns:
             ``pandas`` ``DataFrame`` of dopability limits, with columns:
@@ -2163,123 +2468,52 @@ class DefectThermodynamics(MSONable):
             p/n-type where 'Dopability limit' values are the corresponding
             Fermi level positions in eV, relative to the VBM (``self.vbm``).
         """
-        chempots, el_refs = self._get_chempots(
-            chempots, el_refs
-        )  # returns self.chempots if chempots is None
-        if chempots is None:
-            raise ValueError(
-                "No chemical potentials supplied or present in "
-                "DefectThermodynamics.chempots, so dopability limits cannot be calculated."
-            )
-
-        limit = _parse_limit(chempots, limit)
-        limits = [limit] if limit is not None else list(chempots["limits"].keys())
+        chempots, el_refs, scan_points, limit_dict = self._prepare_doping_scan(
+            chempots, limit, el_refs, n_points, name="dopability limits"
+        )
 
         donor_intercepts: list[tuple] = []
         acceptor_intercepts: list[tuple] = []
-
-        for entry in self.all_stable_entries:
-            if entry.charge_state > 0:  # donor
-                # formation energy is y = mx + c where m = charge_state, c = vbm_formation_energy
-                # so x-intercept is -c/m:
-                donor_intercepts.extend(
-                    (
-                        limit,
-                        entry.name,
-                        -self.get_formation_energy(
-                            entry,
-                            chempots=chempots,
-                            limit=limit,
-                            el_refs=el_refs,
-                            fermi_level=0,
-                        )
-                        / entry.charge_state,
-                    )
-                    for limit in limits
+        for point_label, fe_chempots, fe_limit, entry in self._iter_scan_point_charged_entries(
+            scan_points, chempots
+        ):
+            # formation energy (FE) = q*E_F + c; where c = VBM FE, so x-intercept is -VBM_FE/q:
+            intercept = (
+                -self.get_formation_energy(
+                    entry, chempots=fe_chempots, limit=fe_limit, el_refs=el_refs, fermi_level=0
                 )
-            elif entry.charge_state < 0:  # acceptor
-                acceptor_intercepts.extend(
-                    (
-                        limit,
-                        entry.name,
-                        -self.get_formation_energy(
-                            entry,
-                            chempots=chempots,
-                            limit=limit,
-                            el_refs=el_refs,
-                            fermi_level=0,
-                        )
-                        / entry.charge_state,
-                    )
-                    for limit in limits
-                )
-
-        if not donor_intercepts:
-            donor_intercepts = [("N/A", "N/A", -np.inf)]
-        if not acceptor_intercepts:
-            acceptor_intercepts = [("N/A", "N/A", np.inf)]
-
-        donor_intercepts_df = pd.DataFrame(donor_intercepts, columns=["limit", "name", "intercept"])
-        acceptor_intercepts_df = pd.DataFrame(acceptor_intercepts, columns=["limit", "name", "intercept"])
+                / entry.charge_state
+            )
+            (donor_intercepts if entry.charge_state > 0 else acceptor_intercepts).append(
+                (point_label, entry.name, intercept)
+            )
 
         # get the most p/n-type limit, by getting the limit with the minimum/maximum max/min-intercept,
         # where max/min-intercept is the max/min intercept for that limit (i.e. the compensating intercept)
-        idx = (
-            donor_intercepts_df.groupby("limit")["intercept"].transform("max")
-            == donor_intercepts_df["intercept"]
-        )
-        limiting_donor_intercept_row = donor_intercepts_df.iloc[
-            donor_intercepts_df[idx]["intercept"].idxmin()
-        ]
-        idx = (
-            acceptor_intercepts_df.groupby("limit")["intercept"].transform("min")
-            == acceptor_intercepts_df["intercept"]
-        )
-        limiting_acceptor_intercept_row = acceptor_intercepts_df.iloc[
-            acceptor_intercepts_df[idx]["intercept"].idxmax()
-        ]
-
-        if limiting_donor_intercept_row["intercept"] > limiting_acceptor_intercept_row["intercept"]:
+        donor_row = _get_limiting_intercept_row(donor_intercepts, "max", "idxmin", fallback=-np.inf)
+        acceptor_row = _get_limiting_intercept_row(acceptor_intercepts, "min", "idxmax", fallback=np.inf)
+        if donor_row["intercept"] > acceptor_row["intercept"]:
             warnings.warn(
                 "Donor and acceptor doping limits intersect at negative defect formation energies "
                 "(unphysical)!"
             )
-
-        try:
-            limit_dict = get_rich_poor_limit_dict(chempots)
-        except ValueError:
-            limit_dict = {}
-
-        return pd.DataFrame(
-            [
-                [
-                    _get_limit_name_from_dict(
-                        limiting_donor_intercept_row["limit"], limit_dict, bracket=True
-                    ),
-                    limiting_donor_intercept_row["name"],
-                    round(limiting_donor_intercept_row["intercept"], 3),
-                ],
-                [
-                    _get_limit_name_from_dict(
-                        limiting_acceptor_intercept_row["limit"], limit_dict, bracket=True
-                    ),
-                    limiting_acceptor_intercept_row["name"],
-                    round(limiting_acceptor_intercept_row["intercept"], 3),
-                ],
-            ],
-            columns=["limit", "Compensating Defect", "Dopability Limit (eV from VBM/CBM)"],
-            index=["p-type", "n-type"],
+        return _format_limiting_doping_result(
+            [donor_row, acceptor_row], limit_dict, "Dopability Limit (eV from VBM/CBM)"
         )
 
     def get_doping_windows(
-        self, chempots: dict | None = None, limit: str | None = None, el_refs: dict | None = None
+        self,
+        chempots: dict | None = None,
+        limit: str | None = None,
+        el_refs: dict | None = None,
+        n_points: int = 100,
     ) -> pd.DataFrame:
         r"""
-        Find the doping windows of the defect system, searching over all limits
-        (chemical potential limits) in ``chempots`` and returning the most
+        Find the doping windows of the defect system, searching over all stable
+        chemical potentials (as defined by ``chempots``) and returning the most
         p/n-type conditions, or for a given chemical potential limit (if
         ``limit`` is set or ``chempots`` corresponds to a single chemical
-        potential limit; i.e. {element symbol: chemical potential}).
+        potential limit; i.e. ``{element symbol: chemical potential, ...}``).
 
         Doping window is defined by the formation energy of the lowest energy
         compensating defect species at the corresponding band edge (i.e. VBM
@@ -2290,13 +2524,18 @@ class DefectThermodynamics(MSONable):
 
         Note that the band edge positions are taken from ``self.vbm`` and
         ``self.band_gap``, which are parsed from the `bulk supercell
-        calculation` by default, unless ``bulk_band_gap_vr`` is set during
+        calculation` by default, unless ``bulk_band_gap_outputs`` is set during
         defect parsing.
 
         If a dopant has a higher formation energy than the doping window at the
         band edge, then its charge will be compensated by formation of the
         corresponding limiting defect species (rather than free carrier
         populations).
+
+        If the extrema occur at interior chemical potential points rather than
+        at the vertices (i.e. chemical potential limits), then 'Limit' name
+        used is ``'Interior (μ_X=...)'`` where ``(μ_X=...)`` are the chemical
+        potentials for that interior point.
 
         Args:
             chempots (dict):
@@ -2330,7 +2569,7 @@ class DefectThermodynamics(MSONable):
                   ``chempots`` is a single chemical potential limit.
                 - ``"X-rich"/"X-poor"`` where ``X`` is an element in the
                   system, in which case the most X-rich/poor limit will be used
-                  (e.g. "Li-rich").
+                  (e.g. "Li-rich") -- see |get_X_rich_poor_limit|.
                 - A key in the ``(self.)chempots["limits"]`` dictionary.
 
                 The latter two options can only be used if ``chempots`` is in
@@ -2349,6 +2588,16 @@ class DefectThermodynamics(MSONable):
                 the same input options) to set the default elemental reference
                 energies for all calculations.
                 (Default: None)
+            n_points (int):
+                Approximate number of interior chemical potential grid points
+                to scan (in addition to the chemical potential (vertex) limits)
+                to identify the optimal p/n-type conditions, as the extrema
+                (which are piecewise-linear concave/convex functions of the
+                chemical potentials) can, in complex cases, occur at interior
+                points rather than vertex limits. Set to ``0`` to only scan
+                over vertex limits (faster but less comprehensive). Ignored
+                if ``limit`` is given or there is only a single chemical
+                potential limit. Defaults to 100.
 
         Returns:
             ``pandas`` ``DataFrame`` of doping windows, with columns:
@@ -2356,90 +2605,40 @@ class DefectThermodynamics(MSONable):
             where 'Doping Window' values are the corresponding doping windows
             in eV.
         """
-        chempots, el_refs = self._get_chempots(
-            chempots, el_refs
-        )  # returns self.chempots if chempots is None
-        if chempots is None:
-            raise ValueError(
-                "No chemical potentials supplied or present in "
-                "DefectThermodynamics.chempots, so doping windows cannot be calculated."
-            )
-
-        limit = _parse_limit(chempots, limit)
-        limits = [limit] if limit is not None else list(chempots["limits"].keys())
+        chempots, el_refs, scan_points, limit_dict = self._prepare_doping_scan(
+            chempots, limit, el_refs, n_points, name="doping windows"
+        )
 
         vbm_donor_intercepts: list[tuple] = []
         cbm_acceptor_intercepts: list[tuple] = []
-
-        for entry in self.all_stable_entries:
-            if entry.charge_state > 0:  # donor
-                vbm_donor_intercepts.extend(
-                    (
-                        limit,
-                        entry.name,
-                        self.get_formation_energy(
-                            entry,
-                            chempots=chempots,
-                            limit=limit,
-                            el_refs=el_refs,
-                            fermi_level=0,
-                        ),
-                    )
-                    for limit in limits
+        for point_label, fe_chempots, fe_limit, entry in self._iter_scan_point_charged_entries(
+            scan_points, chempots
+        ):
+            intercepts = vbm_donor_intercepts if entry.charge_state > 0 else cbm_acceptor_intercepts
+            intercepts.append(
+                (
+                    point_label,
+                    entry.name,
+                    self.get_formation_energy(
+                        entry,
+                        chempots=fe_chempots,
+                        limit=fe_limit,
+                        el_refs=el_refs,
+                        fermi_level=0 if entry.charge_state > 0 else self.band_gap,
+                    ),
                 )
-            elif entry.charge_state < 0:  # acceptor
-                cbm_acceptor_intercepts.extend(
-                    (
-                        limit,
-                        entry.name,
-                        self.get_formation_energy(
-                            entry,
-                            chempots=chempots,
-                            limit=limit,
-                            el_refs=el_refs,
-                            fermi_level=self.band_gap,  # type: ignore[arg-type]
-                        ),
-                    )
-                    for limit in limits
-                )
-        if not vbm_donor_intercepts:
-            vbm_donor_intercepts = [("N/A", "N/A", np.inf)]
-        if not cbm_acceptor_intercepts:
-            cbm_acceptor_intercepts = [("N/A", "N/A", -np.inf)]
-
-        vbm_donor_intercepts_df = pd.DataFrame(
-            vbm_donor_intercepts, columns=["limit", "name", "intercept"]
-        )
-        cbm_acceptor_intercepts_df = pd.DataFrame(
-            cbm_acceptor_intercepts, columns=["limit", "name", "intercept"]
-        )
-
-        try:
-            limit_dict = get_rich_poor_limit_dict(chempots)
-        except ValueError:
-            limit_dict = {}
+            )
 
         # get the most p/n-type limit, by getting the limit with the maximum min-intercept, where
         # min-intercept is the min intercept for that limit (i.e. the compensating intercept)
-        limiting_intercept_rows = []
-        for intercepts_df in [vbm_donor_intercepts_df, cbm_acceptor_intercepts_df]:
-            idx = (
-                intercepts_df.groupby("limit")["intercept"].transform("min") == intercepts_df["intercept"]
-            )
-            limiting_intercept_row = intercepts_df.iloc[intercepts_df[idx]["intercept"].idxmax()]
-            limiting_intercept_rows.append(
-                [
-                    _get_limit_name_from_dict(limiting_intercept_row["limit"], limit_dict, bracket=True),
-                    limiting_intercept_row["name"],
-                    round(limiting_intercept_row["intercept"], 3),
-                ]
-            )
-
-        return pd.DataFrame(
-            limiting_intercept_rows,
-            columns=["limit", "Compensating Defect", "Doping Window (eV at VBM/CBM)"],
-            index=["p-type", "n-type"],
-        )
+        rows = [
+            _get_limiting_intercept_row(intercepts, "min", "idxmax", fallback=fallback)
+            for intercepts, fallback in [
+                (vbm_donor_intercepts, np.inf),
+                (cbm_acceptor_intercepts, -np.inf),
+            ]
+        ]
+        return _format_limiting_doping_result(rows, limit_dict, "Doping Window (eV at VBM/CBM)")
 
     def prune_to_stable_entries(
         self,
@@ -2449,19 +2648,19 @@ class DefectThermodynamics(MSONable):
         **kwargs,
     ) -> "DefectThermodynamics":
         """
-        This function takes the defect entries in
-        ``DefectThermodynamics.defect_entries``, prunes them to only those
-        which pass a given stability criterion, and regenerates a new
-        ``DefectThermodynamics`` object with these defect entries.
+        This function takes the defect entries in :attr:`defect_entries`,
+        prunes them to only those which pass a given stability criterion, and
+        regenerates a new |DefectThermodynamics| object with these defect
+        entries.
 
         This function can be used to prune out defect entries which are
         detected to be shallow (perturbed host, 'fake') states according to
-        eigenvalue analysis (see
-        https://doped.readthedocs.io/en/latest/Tips.html#eigenvalue-electronic-structure-analysis
+        eigenvalue analysis (see the
+        :ref:`Tips:Eigenvalue / Electronic Structure Analysis` section
         for more info), and/or entries which are only stable for certain
         Fermi levels outside or within a small window of the band edges.
 
-        Doesn't modify the original ``DefectThermodynamics`` (``self``) object!
+        Doesn't modify the original |DefectThermodynamics| (``self``) object!
 
         This function is used internally in ``doped`` with the
         ``unstable_entries`` argument in ``DefectThermodynamics.plot()``,
@@ -2509,16 +2708,21 @@ class DefectThermodynamics(MSONable):
                 value of this energy window from a band edge).
             **kwargs:
                 Additional keyword arguments to pass to the
-                ``DefectThermodynamics()`` initialisation (via
+                |DefectThermodynamics| initialisation (via
                 ``DefectThermodynamics.from_dict()``).
 
         Returns:
-            New ``DefectThermodynamics`` object with pruned defect entries.
+            New |DefectThermodynamics| object with pruned defect entries.
         """
         if unstable_entries is True:  # all
             return self
 
-        # prune to chosen defects
+        if unstable_entries not in [False, "not shallow"]:  # check unstable_entries input options
+            raise ValueError(
+                f"`unstable_entries` option must be either True, False or 'not shallow' -- not "
+                f"{unstable_entries}. See docs/docstrings for more info."
+            )
+
         # determine tolerances:
         shallow_tol = (
             shallow_charge_stability_tolerance
@@ -2534,7 +2738,11 @@ class DefectThermodynamics(MSONable):
             if stability_tol is not None and fermi_stability_window < stability_tol:
                 continue  # skip
 
-            if defect_entry.is_shallow and fermi_stability_window < shallow_tol:
+            if (
+                fermi_stability_window < shallow_tol
+                and defect_entry.calculation_metadata.get("eigenvalue_data")
+                and defect_entry.is_shallow
+            ):
                 continue  # skip
 
             pruned_defect_entries[name] = defect_entry
@@ -2550,37 +2758,28 @@ class DefectThermodynamics(MSONable):
         defect_thermo_dict.update(kwargs)
         return DefectThermodynamics.from_dict(defect_thermo_dict)
 
-    # TODO: Add option to plot formation energies at the centroid of the chemical stability region? And
-    #  make this the default if no chempots are specified? Or better default to plot both the most (
-    #  most-electronegative-)anion-rich and the (most-electropositive-)cation-rich chempot limits?
-    # TODO: Likewise, add example showing how to plot a metastable state (above the ground state)
-    # TODO: Should have similar colours for similar defect types, an option to just show amalgamated
-    #  lowest energy charge states for each _defect type_) -- equivalent to setting the dist_tol to
-    #  infinity (but should be easier to just do here by taking the short defect name). NaP is an example
-    #  for this -- should have a test built for however we want to handle cases like this. See Ke's example
-    #  case too with different interstitial sites.
-    #   Related: Currently updating `dist_tol` to change the number of defects being plotted,
-    #   can also change the colours of the different defect lines (e.g. for CdTe_wout_meta increasing
-    #   `dist_tol` to 2 to merge all Te interstitials, results in the colours of other defect lines (
-    #   e.g. Cd_Te) changing at the same time -- ideally this wouldn't happen!
-
     def plot(
         self,
         chempots: dict | None = None,
         limit: str | None = None,
         el_refs: dict | None = None,
         all_entries: bool | str = False,
+        dist_tol: float | None = None,
+        defect_subset: list[str] | str | None = None,
         unstable_entries: bool | str = "not shallow",
-        chempot_table: bool | None = None,
-        style_file: PathLike | None = None,
         xlim: tuple | None = None,
         ylim: tuple | None = None,
-        fermi_level: float | None = None,
-        include_site_info: bool = False,
-        colormap: str | colors.Colormap | None = None,
+        include_site_info: bool | None = None,
+        variant_style: str = "fade",
+        color_grouping: str | None = None,
+        colormap: str | colors.Colormap | dict | None = None,
         linestyles: str | list[str] = "-",
+        chempot_table: bool | None = None,
         auto_labels: bool = False,
+        style_file: PathLike | None = None,
+        fermi_level: float | None = None,
         filename: PathLike | None = None,
+        ax: plt.Axes | list[plt.Axes] | np.ndarray | None = None,
         **kwargs,
     ) -> Figure | list[Figure]:
         r"""
@@ -2590,19 +2789,20 @@ class DefectThermodynamics(MSONable):
 
         Note that the band edge positions are taken from ``self.vbm`` and
         ``self.band_gap``, which are parsed from the `bulk supercell
-        calculation` by default, unless ``bulk_band_gap_vr`` is set during
+        calculation` by default, unless ``bulk_band_gap_outputs`` is set during
         defect parsing.
 
         Note that different defect entries (different charge states, and/or
         ground and metastable states (different spin or geometries); e.g.
         interstitials at a given site) are grouped together in distinct defect
-        types according to ``self.dist_tol``, which is also used in transition
-        level analysis and defect concentrations. This can be adjusted as shown
-        in the plotting customisation tutorial:
-        https://doped.readthedocs.io/en/latest/plotting_customisation_tutorial.html
-        See the ``dist_tol`` attribute, ``group_defects_by_distance()`` and
-        ``group_defects_by_type_and_distance()`` functions for more information
-        on clustering strategies.
+        types according to ``self.dist_tol`` (or the ``dist_tol`` argument
+        below, as an ephemeral per-plot override), which is also used in
+        transition level analysis and defect concentrations. This can be
+        adjusted as shown in the
+        :doc:`plotting customisation tutorial <plotting_customisation_tutorial>`.
+        See the :attr:`dist_tol` attribute, :func:`group_defects_by_distance`
+        and :func:`group_defects_by_type_and_distance` functions for more
+        information on clustering strategies.
 
         Args:
             chempots (dict):
@@ -2632,11 +2832,14 @@ class DefectThermodynamics(MSONable):
                 The chemical potential limit for which to plot formation
                 energies. Can be either:
 
-                - ``None``, in which case plots are generated for all limits in
-                  ``chempots``.
+                - ``None``, in which case plots are generated for the most
+                  anion-rich (i.e. most-electronegative-rich) and most
+                  cation-rich (i.e. most-electropositive-rich) limits in
+                  ``chempots``, or for all limits if there are only <=2 limits
+                  or if anion/cation detection fails.
                 - ``"X-rich"/"X-poor"`` where ``X`` is an element in the
                   system, in which case the most X-rich/poor limit will be used
-                  (e.g. "Li-rich").
+                  (e.g. "Li-rich") -- see |get_X_rich_poor_limit|.
                 - A key in the ``(self.)chempots["limits"]`` dictionary.
 
                 The latter two options can only be used if ``chempots`` is in
@@ -2662,6 +2865,23 @@ class DefectThermodynamics(MSONable):
                 If instead set to ``"faded"``, will plot the equilibrium states
                 in bold, and all unstable states in faded grey
                 (default: ``False``)
+            dist_tol (float):
+                If set, temporarily overrides ``self.dist_tol`` (the distance
+                threshold (in Å) for clustering equivalent defect sites; see
+                the ``dist_tol`` property docstring) `for this plot only` --
+                ``self.dist_tol`` (and thus subsequent transition level /
+                concentration analyses) is unaffected. Can be set to ``np.inf``
+                or ``float("inf")`` to amalgamate defects based on defect type
+                (``Defect.name``; e.g. ``Te_i``) with no consideration of
+                distances, showing only the lowest-energy states of that defect
+                type at each Fermi level. (Default: ``None``; use
+                ``self.dist_tol``)
+            defect_subset (list[str], str):
+                If provided, only defects whose name contains at least one of
+                the given substrings are plotted (e.g. ``["v_", "Te_Cd"]``
+                would keep all vacancies plus ``Te_Cd``). A bare string is
+                treated as a single-element list. (Default: ``None`` -- all
+                defects)
             unstable_entries (bool, str):
                 Controls the plotting of unstable/shallow defect states;
                 allowed values are ``True``, ``False`` or ``"not shallow"``.
@@ -2682,15 +2902,6 @@ class DefectThermodynamics(MSONable):
                 If ``True``, defect entries are not pruned based on stability /
                 shallow classification.
                 See ``prune_to_stable_entries`` for more info.
-            chempot_table (Optional[bool]):
-                Whether to include a table of the chemical potentials above the
-                formation energy plot. If ``None`` (default), shown if multiple
-                plots are generated (i.e. multiple chemical potential limits)
-                else not shown.
-            style_file (PathLike):
-                Path to a ``mplstyle`` file to use for the plot. If ``None``
-                (default), uses the default doped style (from
-                ``doped/utils/doped.mplstyle``).
             xlim:
                 Tuple (min,max) giving the range of the x-axis (Fermi level).
                 May want to set manually when including transition level
@@ -2701,40 +2912,133 @@ class DefectThermodynamics(MSONable):
                 energy). May want to set manually when including transition
                 level labels, to avoid crossing the axes. Default is from 0 to
                 just above the maximum formation energy value in the band gap.
-            fermi_level (float):
-                If set, plots a dashed vertical line at this Fermi level value,
-                typically used to indicate the equilibrium Fermi level position
-                if known/calculated (e.g. with
-                ``get_fermi_level_and_concentrations``). (Default: None)
-            include_site_info (bool):
+            include_site_info (bool, None):
                 Whether to include site info in defect names in the plot legend
-                (e.g. ``$Cd_{i_{C3v}}^{0}$`` rather than ``$Cd_{i}^{0}$``).
-                Default is ``False``, where site info is not included unless we
-                have inequivalent sites for the same defect type. If, even with
-                site info added, there are duplicate defect names, then
-                "-a", "-b", "-c"... are appended to the names to differentiate.
-            colormap (str, matplotlib.colors.Colormap):
+                (e.g. ``$Cd_{i_{C3v}}$`` rather than ``$Cd_{i}$``). If ``None``
+                (default), site info is omitted unless needed to disambiguate
+                non-grouped defects with the same name (i.e. inequivalent sites
+                for the same defect type). If ``False``, site info is never
+                included. If ``True``, site info is shown for all defect names.
+                In all cases, if duplicate defect names remain, "-a", "-b",
+                "-c" etc. are appended to the names to differentiate them.
+            variant_style (str):
+                How to differentiate multiple plotted defects of the same
+                colour group (e.g. inequivalent ``Te_i`` sites when
+                ``color_grouping`` = ``"type"``, extrinsic defects of the same
+                element when ``color_grouping`` = ``"element"``, or
+                per-charge-state lines with ``all_entries=True`` and any
+                ``color_grouping`` setting): ``"fade"`` (default; ordered
+                lightness variants of the group's base colour), ``"linestyle"``
+                (cycled linestyles: ``"-"``, ``"--"``, ``":"``, ``"-."``),
+                ``"both"`` or ``"none"``.
+                The base (full) colour/style is assigned to the group's most
+                thermodynamically-relevant line (that which is the lowest
+                energy line of the group over the largest fraction of the
+                in-gap Fermi level range, then 2nd-lowest etc -- or the lowest
+                energy at the Fermi level ('vbm') for metals), with
+                progressively lighter shades / cycled linestyles for higher
+                energy lines.
+                Ignored if an explicit ``Colormap`` object is given as
+                ``colormap`` (linestyle variation is also overridden by an
+                explicit list of ``linestyles``).
+            color_grouping (str):
+                Granularity of the colour grouping (defects sharing a colour
+                are differentiated according to ``variant_style``); one of:
+
+                - ``"type"``: one colour per defect type
+                  (``Defect.name``; e.g. ``v_Cd``, ``Te_i``, ``F_O``).
+                - ``"element"``: mostly the same as ``"type"``, except
+                  `extrinsic` defects of the same element are grouped under a
+                  single colour (e.g. ``F_O`` and ``F_i`` -> ``"F"``);
+                  intrinsic defects are unaffected, so this is equivalent to
+                  ``"type"`` for systems with no extrinsic defects. Note that
+                  the thermodynamic-dominance ordering within such element
+                  groups (i.e. most opaque/solid line used for dominant
+                  lowest-energy defect in the group) can depend on the chemical
+                  potential conditions (unlike ``"type"`` / ``"site"`` groups).
+                - ``"site"``: one colour per defect `group` (i.e. per cluster
+                  of defect sites, keyed on the group names in
+                  ``DefectThermodynamics.all_entries``; e.g.
+                  ``Te_i_Td_Te2.83_a`` and ``Te_i_Td_Te2.83_b`` get separate
+                  colours). Note that group names (and thus colour assignments)
+                  then depend on ``dist_tol``, unlike the ``"element"`` /
+                  ``"type"`` groupings.
+
+                If not set (default: ``None``), ``"type"`` is used,
+                automatically escalated to finer granularity (-> ``"site"``,
+                then one colour per line) when it would give only a single
+                colour group for the whole system (e.g. only one defect type
+                present), so that a range of colours is used rather than
+                variants of one colour. An explicitly-set ``color_grouping`` is
+                always used as-is (with no automatic escalation).
+            colormap (str, matplotlib.colors.Colormap, dict):
                 Colormap to use for the formation energy lines, either as a
                 string (which can be a colormap name from
                 https://matplotlib.org/stable/users/explain/colors/colormaps or
                 from https://www.fabiocrameri.ch/colourmaps -- append 'S' if
-                using a sequential colormap from the latter) or a ``Colormap``
-                / ``ListedColormap`` object.
-                If ``None`` (default), uses ``tab10`` with ``alpha=0.75`` (if
-                10 or fewer lines to plot), ``tab20`` (if 20 or fewer lines) or
-                ``batlow`` (if more than 20 lines; citation:
-                https://zenodo.org/records/8409685).
+                using a sequential colormap from the latter), a ``Colormap`` /
+                ``ListedColormap`` object, or a dict of
+                ``{defect type, extrinsic element or group name: colour}``
+                user overrides (e.g. ``{"Te_i": "tab:pink"}`` or
+                ``{"F": "tab:green"}``; non-specified defects filled from the
+                default palette). If ``None`` (default), uses the ``doped``
+                default palette (``PETROFF10_EXTENDED_40``; ``petroff10``; see
+                https://matplotlib.org/stable/gallery/style_sheets/petroff10
+                and https://arxiv.org/abs/2107.02270 -- extended to 40
+                maximally-distinct colours with the ``glasbey`` algorithm;
+                cycled if more than 40 colour groups). Use
+                ``colormap="tab10_alpha_0.75"`` to match old ``doped<4`` plots.
+
+                Unless an explicit ``Colormap`` object is given (in which case
+                colours are assigned by line position, in order of appearance
+                in the plot legend), colours are keyed based on
+                ``color_grouping``; defect type (i.e. ``Defect.name``; e.g.
+                ``v_Cd``, ``Te_i`` -- see ``get_defect_type_palette``) for
+                ``"type"`` and intrinsic ``"element"`` colour groupings; while
+                extrinsic ``"element"`` groupings key on the element symbol and
+                ``"site"``-grouped colours (explicitly set, or auto-escalated
+                for single-defect-type systems) instead key on the plotted
+                group names -- see ``color_grouping``. Thus plots of the same
+                system should share base colours for the same defects,
+                regardless of ``dist_tol``, ``defect_subset`` or
+                ``unstable_entries`` choices (with intrinsic defect base
+                colours also unchanged upon later addition of extrinsic
+                defects, for listed/discrete colormaps).
             linestyles (list):
                 Linestyles to use for the formation energy lines, either as a
                 single linestyle (``str``) or list of linestyles
                 (``list[str]``) in the order of appearance of lines in the plot
-                legend. Default is ``"-"``; i.e. solid lines for all entries.
+                legend. Default is ``"-"``; i.e. solid lines for all entries
+                (unless ``variant_style`` includes linestyle variation).
+            chempot_table (bool | None):
+                Whether to include a table of the chemical potentials above the
+                formation energy plot. If ``None`` (default), shown if multiple
+                plots are generated (i.e. multiple chemical potential limits)
+                else not shown.
             auto_labels (bool):
                 Whether to automatically label the transition levels with their
                 charge states. If there are many transition levels, this can be
-                quite ugly. (default: ``False``)
-            filename (PathLike): Filename to save the plot to.
-            (Default: None (not saved))
+                quite ugly. Default: ``False``.
+            style_file (PathLike):
+                Path to a ``mplstyle`` file to use for the plot. If ``None``
+                (default), uses the default doped style (from
+                ``doped/utils/doped.mplstyle``).
+            fermi_level (float):
+                If set, plots a dashed vertical line at this Fermi level value,
+                typically used to indicate the equilibrium Fermi level position
+                if known/calculated (e.g. with
+                ``get_fermi_level_and_concentrations``). Default: None.
+            filename (PathLike): Filename to save the plot to. Default: None
+                (not saved).
+            ax (plt.Axes, list[plt.Axes]):
+                ``matplotlib`` ``Axes`` to plot onto (e.g. for multi-panel
+                figures), rather than creating new figure(s), in which case the
+                parent ``Figure`` of the ``Axes`` is returned. If multiple
+                chemical potential limits are plotted (i.e. ``limit`` not set),
+                a list/array of ``Axes`` (one per limit, in order) should be
+                given. Creating the figure within the ``doped_plot_style()``
+                context manager (from ``doped.utils.plotting``) applies the
+                ``doped`` plot style to the whole figure. Default: None.
             **kwargs:
                 Additional keyword arguments for advanced customisation, such
                 as ``shallow_charge_stability_tolerance`` or
@@ -2746,9 +3050,6 @@ class DefectThermodynamics(MSONable):
             ``matplotlib`` ``Figure`` object, or list of ``Figure`` objects if
             multiple limits chosen.
         """
-        from shakenbreak.plotting import _install_custom_font
-
-        _install_custom_font()
         if all_entries not in [False, True, "faded"]:  # check input options
             raise ValueError(
                 f"`all_entries` option must be either False, True, or 'faded', not {all_entries}"
@@ -2763,7 +3064,13 @@ class DefectThermodynamics(MSONable):
             }  # empty chempots dict to allow plotting, user will be warned
 
         limit = _parse_limit(chempots, limit)
-        limits = [limit] if limit is not None else list(chempots["limits"].keys())
+        limits = [limit] if limit is not None else _get_limits_to_plot(chempots, self.bulk_formula)
+        axes = None if ax is None else list(np.asarray(ax, dtype=object).ravel())  # Axes, or list/array
+        if axes is not None and len(axes) != len(limits):
+            raise ValueError(
+                f"Got {len(axes)} `Axes` with `ax`, but there are {len(limits)} chemical potential limits "
+                f"to plot ({limits}). Provide one `Axes` per limit, or set `limit` to plot a single limit."
+            )
 
         if (
             chempots
@@ -2782,23 +3089,32 @@ class DefectThermodynamics(MSONable):
                 "of formation energies, but the transition level positions will be unaffected."
             )
 
-        if unstable_entries not in [False, True, "not shallow"]:  # check unstable_entries input options
-            raise ValueError(
-                f"`unstable_entries` option must be either True, False, 'not shallow', "
-                f"not {unstable_entries}. See DefectThermodynamics.plot docstring for more info."
-            )
-
-        # unstable_entries pruning:
-        thermo_to_plot = self.prune_to_stable_entries(
-            unstable_entries=unstable_entries, **kwargs
+        thermo_to_plot = self
+        if dist_tol is not None and dist_tol != self.dist_tol:  # ephemeral dist_tol override; regroup
+            thermo_to_plot = DefectThermodynamics.from_dict(  # first, so that stability classification...
+                {**self.as_dict(), "dist_tol": dist_tol, "check_compatibility": False}  # ...in pruning...
+            )  # ...below uses the overridden grouping (stability windows depend on the defect grouping)
+        thermo_to_plot = thermo_to_plot.prune_to_stable_entries(  # unstable_entries pruning
+            unstable_entries=unstable_entries,
+            **kwargs,  # unstable entries kwargs
         )  # Note that this will need to be updated if we add other kwarg options to this function
 
-        style_file = style_file or f"{os.path.dirname(__file__)}/utils/doped.mplstyle"
-        plt.style.use(style_file)  # enforce style, as style.context currently doesn't work with jupyter
-        with plt.style.context(style_file):
+        resolved_color_grouping = color_grouping or "type"  # (only used for palette computation below,
+        # so the ``None`` -> ``"type"`` default here is inconsequential if user provides ``Colormap``)
+        if color_grouping is None and not isinstance(colormap, colors.Colormap):
+            # default; "type" grouping, with auto escalation to finer granularity if only one group
+            resolved_color_grouping = _resolve_color_grouping(self, colormap=colormap)
+        group_palette = (  # from full (un-pruned) entry set for base-colour stability across plot choices:
+            None  # ("site" grouping keys on group names, which can shift under pruning, so its palette
+            # is instead computed from the pruned thermo within ``formation_energy_plot``):
+            if isinstance(colormap, colors.Colormap) or resolved_color_grouping == "site"
+            else get_defect_type_palette(self, resolved_color_grouping, colormap)
+        )
+
+        with doped_plot_style(style_file):
             figs = []
-            for limit in limits:
-                dft_chempots = chempots["limits"][limit]
+            for i, limit in enumerate(limits):
+                abs_chempots = chempots["limits"][limit]
                 plot_title = limit if len(limits) > 1 else None
                 plot_filename = (
                     f"{filename.rsplit('.', 1)[0]}_{limit}.{filename.rsplit('.', 1)[1]}"
@@ -2810,37 +3126,237 @@ class DefectThermodynamics(MSONable):
                     warnings.filterwarnings("ignore", "No chemical potentials")
                     fig = formation_energy_plot(
                         thermo_to_plot,
-                        dft_chempots=dft_chempots,
+                        abs_chempots=abs_chempots,
                         el_refs=el_refs,
-                        chempot_table=chempot_table if chempot_table is not None else len(limits) > 1,
                         all_entries=all_entries,
+                        defect_subset=defect_subset,
                         xlim=xlim,
                         ylim=ylim,
-                        fermi_level=fermi_level,
                         include_site_info=include_site_info,
-                        title=plot_title,
+                        variant_style=variant_style,
+                        color_grouping=color_grouping,
                         colormap=colormap,
                         linestyles=linestyles,
+                        group_palette=group_palette,
+                        chempot_table=chempot_table if chempot_table is not None else len(limits) > 1,
                         auto_labels=auto_labels,
-                        filename=plot_filename,
+                        fermi_level=fermi_level,
+                        title=plot_title,
+                        filename=plot_filename if axes is None else None,  # with ``ax``, saved below
+                        ax=None if axes is None else axes[i],
                     )
                 figs.append(fig)
 
+            if axes is not None and filename:
+                # save (e.g. multi-panel) figure(s) once all limits are plotted
+                for fig in dict.fromkeys(figs):  # unique figures
+                    fig.savefig(filename, dpi=600, bbox_inches="tight", transparent=True)
+
             return figs[0] if len(figs) == 1 else figs
+
+    def plot_transition_levels(
+        self,
+        all: bool | str = "faded",
+        defect_subset: list[str] | str | None = None,
+        unstable_entries: bool | str = "not shallow",
+        include_site_info: bool | None = None,
+        ylim: tuple | None = None,
+        show_charge_labels: bool = True,
+        show_band_labels: bool | None = None,
+        label_fontsize: float | None = None,
+        column_width: float = 0.4,
+        figsize: tuple | None = None,
+        style_file: PathLike | None = None,
+        filename: PathLike | None = None,
+        ax: plt.Axes | None = None,
+        **kwargs,
+    ) -> Figure:
+        r"""
+        Produce a vertical defect energy level / charge-transition level
+        diagram, with one column per defect and short horizontal lines marking
+        each charge transition level within the host band gap, labelled with
+        the corresponding charge state transition.
+
+        Note that the band edge positions are taken from ``self.vbm`` and
+        ``self.band_gap``, which are parsed from the `bulk supercell`
+        calculation by default, unless ``bulk_band_gap_outputs`` is set during
+        defect parsing. The VBM lies at 0 eV (blue shaded region), and the CBM
+        lies at ``self.band_gap`` (orange shaded region).
+
+        Metastable charge states are denoted with a ``*`` in the charge
+        transition labels.
+
+        This function uses an intelligent dynamic label placement algorithm to
+        try and label each of the charge transition levels without having
+        overlapping labels/lines. However, in some edge cases (e.g. with many
+        bunched transition levels, metastable charge states etc.) this can
+        still give imperfect results, in which case we advise saving to PDF or
+        another vector graphic file type, and manually editing (for
+        publication-ready figures).
+
+        Args:
+            all (bool, str):
+                Controls inclusion of single-electron transition levels
+                involving metastable defect charge states (denoted with ``*``
+                in the labels). Mostly equivalent to ``all`` in |get_TLs|.
+                Allowed values:
+
+                - ``"faded"`` (default): show all single-electron TLs, with
+                  metastable-containing TLs drawn as faded grey lines `without`
+                  labels (keeps the plot uncluttered).
+                - ``"faded_labels"``: same as ``"faded"`` but `with` labels
+                  drawn for the faded metastable TLs too.
+                - ``True``: show all single-electron TLs at full opacity, all
+                  labelled.
+                - ``False``: show only the thermodynamic ground-state
+                  transition levels (i.e. those visible on the standard defect
+                  formation energy diagram).
+            defect_subset (list[str], str):
+                If provided, only defects whose name contains at least one of
+                the given substrings are plotted (e.g. ``["v_", "Te_Cd"]``
+                would keep all vacancies plus ``Te_Cd``). A bare string is
+                treated as a single-element list. (Default: ``None`` -- all
+                defects)
+            unstable_entries (bool, str):
+                Controls the inclusion of unstable/shallow defect states, as in
+                :meth:`plot`; allowed values are ``True``, ``False`` or
+                ``"not shallow"``. If ``"not shallow"`` (default), defect
+                entries which are predicted to be shallow (perturbed host)
+                states according to eigenvalue analysis and only stable for
+                Fermi levels within a small window to a band edge
+                (``shallow_stability_tol``) are omitted. If ``False``, `all`
+                defects which are not stable for any Fermi level in the band
+                gap are `also` omitted. If ``True``, defect entries are not
+                pruned based on stability / shallow classification. See
+                ``prune_to_stable_entries`` for more info.
+            include_site_info (bool, None):
+                Whether to include site info in defect names in the column
+                headers (e.g. ``$V_{Cd_{Td}}$`` rather than ``$V_{Cd}$``). If
+                ``None`` (default), site info is omitted unless needed to
+                disambiguate non-grouped defects with the same name (i.e.
+                inequivalent sites for the same defect type). If ``False``,
+                site info is never included. If ``True``, site info is shown
+                for all defect names. In all cases, if duplicate defect names
+                remain, "-a", "-b", "-c" etc. are appended to the names to
+                differentiate them.
+            ylim (tuple):
+                Energy axis limits in eV (relative to ``self.vbm``). Defaults
+                to ``(-0.05 * band_gap, 1.05 * band_gap)``.
+            show_charge_labels (bool):
+                Whether to label each transition level with its charge states
+                (e.g. ``"(+1/0)"``). Defaults to ``True``.
+            show_band_labels (bool):
+                Whether to draw the "VBM" and "CBM" labels in the blue/orange
+                band-edge shaded zones. If ``None`` (default), they are shown
+                only if they would not overlap any transition level label
+                (right side of plot preferred, falling back to the left); if
+                both sides would clash they are hidden. ``True`` forces them on
+                the right; ``False`` hides them.
+            label_fontsize (float):
+                Font size for the charge transition labels. Defaults to ~90%
+                of the current ``matplotlib`` ``font.size`` rcParam. Can be a
+                useful parameter to tune for busy plots.
+            column_width (float):
+                Width (in axes units) of the horizontal line segments inside
+                each defect column, where the column spacing is equal to ``1``.
+                Defaults to ``0.4``. Can be a useful parameter to tune for busy
+                plots.
+            figsize (tuple):
+                ``(width, height)`` of the figure in inches. Defaults to a size
+                that scales with the number of defects. Cannot be set with
+                ``ax`` (in which case the size of ``ax`` is used).
+            style_file (PathLike):
+                Path to a ``mplstyle`` file to use for the plot. If ``None``
+                (default), uses the default doped style (from
+                ``doped/utils/doped.mplstyle``).
+            filename (PathLike):
+                If set, save the figure to this path. (Default: None)
+            ax (plt.Axes):
+                ``matplotlib`` ``Axes`` to plot onto (e.g. for multi-panel
+                figures), rather than creating a new figure, in which case the
+                parent ``Figure`` of ``ax`` is returned (and saved, if
+                ``filename`` is set). Creating the figure within the
+                ``doped_plot_style()`` context manager (from
+                ``doped.utils.plotting``) applies the ``doped`` plot style to
+                the whole figure. Default: None.
+            **kwargs:
+                Additional keyword arguments controlling the stability window
+                tolerances when pruning unstable/shallow entries (e.g.
+                ``shallow_charge_stability_tolerance`` or
+                ``charge_stability_tolerance``); see
+                ``prune_to_stable_entries`` for more info.
+
+        Returns:
+            ``matplotlib`` ``Figure`` object.
+        """
+        with doped_plot_style(style_file):
+            return transition_level_diagram(
+                self.prune_to_stable_entries(unstable_entries=unstable_entries, **kwargs),
+                all=all,
+                defect_subset=defect_subset,
+                include_site_info=include_site_info,
+                ylim=ylim,
+                show_charge_labels=show_charge_labels,
+                show_band_labels=show_band_labels,
+                label_fontsize=label_fontsize,
+                column_width=column_width,
+                figsize=figsize,
+                filename=filename,
+                ax=ax,
+            )
+
+    def _get_single_electron_tls(self) -> dict[str, list[TransitionLevel]]:
+        """
+        Compute all single-electron charge transition levels for each defect.
+
+        Returns a ``{defect_name: [TransitionLevel, ...]}`` dict where each
+        entry corresponds to a transition between consecutive charge states
+        (i.e. single-electron charge transfer TL) ``q_pos`` and
+        ``q_neg = q_pos - 1`` (so ``q_pos`` is always the more positive charge
+        state), ``TL_eV`` is the (full-precision) transition level position in
+        eV relative to the VBM (``self.vbm``), and ``pos_meta``/``neg_meta``
+        indicate whether the upper/lower charge state is metastable (i.e. not
+        in ``self.all_stable_entries``). The ``faded`` rendering flag is left
+        at its ``False`` default.
+
+        Shared by |get_TLs| and transition level plotting routines
+        (:func:`~doped.utils.plotting._get_transition_level_data`).
+        """
+        stable_entries = self.all_stable_entries
+        single_electron_tls: dict[str, list[TransitionLevel]] = {}
+        for defect_name, grouped_defect_entries in self.all_entries.items():
+            sorted_entries = sorted(grouped_defect_entries, key=lambda x: x.charge_state)
+            tls: list[TransitionLevel] = []
+            for pos, neg in product(sorted_entries, repeat=2):
+                if pos.charge_state - neg.charge_state != 1:
+                    continue
+                mean_VBM = float(  # take mean VBM, should be the same, but allow for small differences
+                    np.mean([x.calculation_metadata.get("vbm", self.vbm) for x in [pos, neg]])
+                )
+                TL = neg.get_ediff() - pos.get_ediff() - mean_VBM
+                pos_meta = not any(pos == y for y in stable_entries)
+                neg_meta = not any(neg == y for y in stable_entries)
+                tls.append(
+                    TransitionLevel(float(TL), (pos.charge_state, neg.charge_state), pos_meta, neg_meta)
+                )
+            single_electron_tls[defect_name] = tls
+        return single_electron_tls
 
     def get_transition_levels(
         self,
         all: bool = False,
         format_charges: bool = True,
+        unstable_entries: bool | str = "not shallow",
+        **kwargs,
     ) -> pd.DataFrame | None:
         """
         Return a ``DataFrame`` of the charge transition levels for the defects
-        in the ``DefectThermodynamics`` object (stored in the
-        ``transition_level_map`` attribute).
+        in the |DefectThermodynamics| object (stored in the
+        :attr:`transition_level_map` attribute).
 
         Note that the transition level (and Fermi level) positions are given
         relative to ``self.vbm``, which is the VBM eigenvalue of the bulk
-        supercell calculation by default, unless ``bulk_band_gap_vr`` is set
+        supercell calculation by default, unless ``bulk_band_gap_outputs`` is set
         during defect parsing.
 
         By default, only returns the thermodynamic ground-state transition
@@ -2870,29 +3386,40 @@ class DefectThermodynamics(MSONable):
             (0, 1 or 2). Only included if ``all = True``.
 
         Args:
-              all (bool):
-                    Whether to print all single-electron transition levels
-                    (i.e. including metastable defect states), or just the
-                    thermodynamic ground-state transition levels (default).
-              format_charges (bool):
-                    Whether to format the transition level charge states as
-                    strings (e.g. ``"ε(+1/+2)"``) or keep in list format (e.g.
-                    ``[1,2]``). Default is ``True``.
+            all (bool):
+                Whether to print all single-electron transition levels (i.e.
+                including metastable defect states), or just the thermodynamic
+                ground-state transition levels (default).
+            format_charges (bool):
+                Whether to format the transition level charge states as strings
+                (e.g. ``"ε(+1/+2)"``) or keep in list format (e.g. ``[1,2]``).
+                Default is ``True``.
+            unstable_entries (bool, str):
+                Controls the inclusion of unstable/shallow defect states, as in
+                ``DefectThermodynamics.plot()``; allowed values are ``True``,
+                ``False`` or ``"not shallow"``. If ``"not shallow"`` (default),
+                defect entries which are predicted to be shallow (perturbed
+                host) states according to eigenvalue analysis and only stable
+                for Fermi levels within a small window to a band edge
+                (``shallow_stability_tol``) are omitted. If ``False``, `all`
+                defects which are not stable for any Fermi level in the band
+                gap are `also` omitted. If ``True``, defect entries are not
+                pruned based on stability / shallow classification. See
+                ``prune_to_stable_entries`` for more info.
+            **kwargs:
+                Additional keyword arguments to control the stability window
+                tolerances when pruning unstable/shallow entries (e.g.
+                ``shallow_charge_stability_tolerance`` or
+                ``charge_stability_tolerance``); see
+                ``prune_to_stable_entries`` for more info.
         """
+        tl_thermo = self.prune_to_stable_entries(unstable_entries=unstable_entries, **kwargs)
+
         # create a dataframe from the transition level map, with defect name, transition level charges and
         # TL position in eV from the VBM:
         transition_level_map_list = []
 
-        def _TL_naming_func(TL_charges, i_meta=False, j_meta=False):
-            if not format_charges:
-                return TL_charges
-            i, j = TL_charges
-            return (
-                f"ε({'+' if i > 0 else ''}{i}{'*' if i_meta else ''}/"
-                f"{'+' if j > 0 else ''}{j}{'*' if j_meta else ''})"
-            )
-
-        for defect_name, transition_level_dict in self.transition_level_map.items():
+        for defect_name, transition_level_dict in tl_thermo.transition_level_map.items():
             if not transition_level_dict:
                 transition_level_map_list.append(  # add defects with no TL to dataframe as "None"
                     {
@@ -2900,8 +3427,8 @@ class DefectThermodynamics(MSONable):
                         "Charges": "None",
                         "eV from VBM": np.inf,
                         "In Band Gap?": False,
-                        "-q_i": np.inf,  # for sorting
-                        "-q_j": np.inf,  # for sorting
+                        "-q_pos": np.inf,  # for sorting
+                        "-q_neg": np.inf,  # for sorting
                     }
                 )
                 if all:
@@ -2911,41 +3438,47 @@ class DefectThermodynamics(MSONable):
                 transition_level_map_list.extend(
                     {
                         "Defect": defect_name,
-                        "Charges": _TL_naming_func(transition_level_charges),
+                        "Charges": (
+                            _format_TL_charge_label(transition_level_charges, prefix="ε")
+                            if format_charges
+                            else transition_level_charges
+                        ),
                         "eV from VBM": round(TL, 3),
-                        "In Band Gap?": (TL > 0) and (self.band_gap > TL),
-                        "-q_i": -transition_level_charges[0],  # for sorting
-                        "-q_j": -transition_level_charges[1],  # for sorting
+                        "In Band Gap?": bool(
+                            (TL > 0) and tl_thermo.band_gap and (tl_thermo.band_gap > TL)
+                        ),
+                        "-q_pos": -transition_level_charges[0],  # for sorting
+                        "-q_neg": -transition_level_charges[1],  # for sorting
                     }
                     for TL, transition_level_charges in transition_level_dict.items()
                 )
 
         # now get metastable TLs
         if all:
-            for defect_name_wout_charge, grouped_defect_entries in self.all_entries.items():
-                sorted_defect_entries = sorted(
-                    grouped_defect_entries, key=lambda x: x.charge_state
-                )  # sort by charge
-                for i, j in product(sorted_defect_entries, repeat=2):
-                    if i.charge_state - j.charge_state == 1:
-                        # take mean VBM, ofc should be the same, but allow for small differences
-                        mean_VBM = np.mean([x.calculation_metadata.get("vbm", self.vbm) for x in [i, j]])
-                        TL = j.get_ediff() - i.get_ediff() - mean_VBM
-                        i_meta = not any(i == y for y in self.all_stable_entries)
-                        j_meta = not any(j == y for y in self.all_stable_entries)
-                        transition_level_map_list.append(
-                            {
-                                "Defect": defect_name_wout_charge,
-                                "Charges": _TL_naming_func(
-                                    [i.charge_state, j.charge_state], i_meta=i_meta, j_meta=j_meta
-                                ),
-                                "eV from VBM": round(TL, 3),
-                                "In Band Gap?": (TL > 0) and (self.band_gap > TL),
-                                "N(Metastable)": [i_meta, j_meta].count(True),
-                                "-q_i": -i.charge_state,  # for sorting
-                                "-q_j": -j.charge_state,  # for sorting
-                            }
-                        )
+            for defect_name_wout_charge, tls in tl_thermo._get_single_electron_tls().items():
+                for TL, transition_level_charges, pos_meta, neg_meta, _faded in tls:
+                    transition_level_map_list.append(
+                        {
+                            "Defect": defect_name_wout_charge,
+                            "Charges": (
+                                _format_TL_charge_label(
+                                    transition_level_charges,
+                                    pos_meta=pos_meta,
+                                    neg_meta=neg_meta,
+                                    prefix="ε",
+                                )
+                                if format_charges
+                                else transition_level_charges
+                            ),
+                            "eV from VBM": round(TL, 3),
+                            "In Band Gap?": bool(
+                                (TL > 0) and tl_thermo.band_gap and (tl_thermo.band_gap > TL)
+                            ),
+                            "N(Metastable)": [pos_meta, neg_meta].count(True),
+                            "-q_pos": -transition_level_charges[0],  # for sorting
+                            "-q_neg": -transition_level_charges[1],  # for sorting
+                        }
+                    )
 
         if not transition_level_map_list:
             warnings.warn("No transition levels found for chosen parameters!")
@@ -2956,20 +3489,22 @@ class DefectThermodynamics(MSONable):
             tl_df["N(Metastable)"] = 0
 
         # sort df by Defect appearance order in defect_entries, Defect, then by TL position:
-        tl_df["Defect Appearance Order"] = tl_df["Defect"].map(self._map_sort_func)
+        tl_df["Defect Appearance Order"] = tl_df["Defect"].map(tl_thermo._map_sort_func)
         tl_df = tl_df.sort_values(
-            by=["Defect Appearance Order", "Defect", "-q_i", "-q_j", "N(Metastable)", "eV from VBM"]
+            by=["Defect Appearance Order", "Defect", "-q_pos", "-q_neg", "N(Metastable)", "eV from VBM"]
         )
-        tl_df = tl_df.drop(columns=["Defect Appearance Order", "-q_i", "-q_j"])
+        tl_df = tl_df.drop(columns=["Defect Appearance Order", "-q_pos", "-q_neg"])
         if not all:
             tl_df = tl_df.drop(columns="N(Metastable)")
         return tl_df.set_index(["Defect", "Charges"])
 
-    def print_transition_levels(self, all: bool = False):
+    def print_transition_levels(
+        self, all: bool = False, unstable_entries: bool | str = "not shallow", **kwargs
+    ):
         """
         Iteratively prints the charge transition levels for the defects in the
-        ``DefectThermodynamics`` object (stored in the ``transition_level_map``
-        attribute).
+        |DefectThermodynamics| object (stored in the
+        :attr:`transition_level_map` attribute).
 
         By default, only returns the thermodynamic ground-state transition
         levels (i.e. those visible on the defect formation energy diagram), not
@@ -2983,13 +3518,33 @@ class DefectThermodynamics(MSONable):
         ``all = True``.
 
         Args:
-              all (bool):
-                    Whether to print all single-electron transition levels
-                    (i.e. including metastable defect states), or just the
-                    thermodynamic ground-state transition levels (default).
+            all (bool):
+                Whether to print all single-electron transition levels (i.e.
+                including metastable defect states), or just the thermodynamic
+                ground-state transition levels (default).
+            unstable_entries (bool, str):
+                Controls the inclusion of unstable/shallow defect states, as in
+                ``DefectThermodynamics.plot()``; allowed values are ``True``,
+                ``False`` or ``"not shallow"``. If ``"not shallow"`` (default),
+                defect entries which are predicted to be shallow (perturbed
+                host) states according to eigenvalue analysis and only stable
+                for Fermi levels within a small window to a band edge
+                (``shallow_stability_tol``) are omitted. If ``False``, `all`
+                defects which are not stable for any Fermi level in the band
+                gap are `also` omitted. If ``True``, defect entries are not
+                pruned based on stability / shallow classification. See
+                ``prune_to_stable_entries`` for more info.
+            **kwargs:
+                Additional keyword arguments to control the stability window
+                tolerances when pruning unstable/shallow entries (e.g.
+                ``shallow_charge_stability_tolerance`` or
+                ``charge_stability_tolerance``); see
+                ``prune_to_stable_entries`` for more info.
         """
+        tl_thermo = self.prune_to_stable_entries(unstable_entries=unstable_entries, **kwargs)
+
         if not all:
-            for defect_name, tl_info in self.transition_level_map.items():
+            for defect_name, tl_info in tl_thermo.transition_level_map.items():
                 bold_print(f"Defect: {defect_name}")
                 for tl_efermi, chargeset in tl_info.items():
                     print(
@@ -3000,14 +3555,16 @@ class DefectThermodynamics(MSONable):
                 print("")  # add space
 
         else:
-            all_TLs_df = self.get_transition_levels(all=True)
-            if all_TLs_df is None:
+            # any pruning already applied above, so don't re-prune (unstable_entries=True):
+            all_df = tl_thermo.get_transition_levels(all=True, unstable_entries=True)
+            if all_df is None:
                 return
-            for defect_name, tl_df in all_TLs_df.groupby("Defect", sort=False):
-                bold_print(f"Defect: {defect_name}")
+            for group_name, tl_df in all_df.groupby("Defect", sort=False):
+                bold_print(f"Defect: {group_name}")
                 for index, row in tl_df.iterrows():
-                    if index[1] != "None":  # charges
-                        print(f"Transition level {index[1]} at {row['eV from VBM']:.3f} eV above the VBM")
+                    tl_label = cast("tuple", index)[1]  # (Defect, Transition Level) MultiIndex
+                    if tl_label != "None":  # TL to print
+                        print(f"Transition level {tl_label} at {row['eV from VBM']:.3f} eV above the VBM")
                 print("")  # add space
 
     def get_symmetries_and_degeneracies(
@@ -3018,9 +3575,9 @@ class DefectThermodynamics(MSONable):
         **kwargs,
     ) -> pd.DataFrame:
         r"""
-        Generates a table of the bulk-site & relaxed defect point group
+        Generates a table of the bulk site & relaxed defect point group
         symmetries, spin/orientational/total degeneracies and (bulk-)site
-        multiplicities for each defect in the ``DefectThermodynamics`` object.
+        multiplicities for each defect in the |DefectThermodynamics| object.
 
         Table Key:
 
@@ -3042,49 +3599,28 @@ class DefectThermodynamics(MSONable):
 
         Point group symmetries are taken from the calculation_metadata
         ("relaxed point symmetry" and "bulk site symmetry") if present (should
-        be, if parsed with doped and defect supercell doesn't break host
-        periodicity), otherwise are attempted to be recalculated.
+        be, if parsed with doped), otherwise are attempted to be recalculated.
+        Relaxed point symmetries are determined by direct isometry analysis of
+        the local defect environment (see
+        |point_symmetry_from_defect_entry|), which is insensitive to
+        periodicity-breaking supercell shapes (unlike global space-group
+        analysis).
 
-        Note: ``doped`` tries to use the ``defect_entry.defect_supercell`` to
-        determine the `relaxed` site symmetry. However, it should be noted that
-        this is not guaranteed to work in all cases; namely for non-diagonal
-        supercell expansions, or sometimes for non-scalar supercell expansion
-        matrices (e.g. a 2x1x2 expansion)(particularly with high-symmetry
-        materials) which can mess up the periodicity of the cell. doped tries
-        to automatically check if this is the case, and will warn you if so.
-
-        This can also be checked by using this function on your doped
-        `generated` defects:
-
-        .. code-block:: python
-
-            from doped.generation import get_defect_name_from_entry
-            for defect_name, defect_entry in defect_gen.items():
-                print(defect_name,
-                      get_defect_name_from_entry(defect_entry, relaxed=False),
-                      get_defect_name_from_entry(defect_entry), "\n")
-
-        And if the point symmetries match in each case, then doped should be
-        able to correctly determine the final relaxed defect symmetry (and
-        orientational degeneracy) -- otherwise periodicity-breaking prevents
-        this.
-
-        If periodicity-breaking prevents auto-symmetry determination, you can
-        manually determine the relaxed defect and bulk-site point symmetries,
-        and/or orientational degeneracy, from visualising the structures (e.g.
-        using VESTA)(can use ``get_orientational_degeneracy`` to obtain the
-        corresponding orientational degeneracy factor for given defect/bulk
-        site point symmetries) and setting the corresponding values in the
-        ``'relaxed point symmetry'`` / ``'bulk site symmetry'`` entries in
-        ``DefectEntry.calculation_metadata`` and/or
+        You can also manually determine the relaxed defect and bulk site point
+        symmetries, and/or orientational degeneracy, from visualising the
+        structures (e.g. using VESTA)(can use |get_orientational_degeneracy| to
+        obtain the corresponding orientational degeneracy factor for given
+        defect/bulk site point symmetries) and setting the corresponding values
+        in the ``'relaxed point symmetry'`` / ``'bulk site symmetry'`` entries
+        in ``DefectEntry.calculation_metadata`` and/or
         ``DefectEntry.degeneracy_factors['orientational degeneracy']``
         attributes.
-        Note that the bulk-site point symmetry corresponds to that of
+        Note that the bulk site point symmetry corresponds to that of
         ``DefectEntry.defect``, or equivalently
         ``calculation_metadata["bulk_site"]/["unrelaxed_defect_structure"]``,
         which for vacancies/substitutions is the symmetry of the corresponding
         bulk site, while for interstitials it is the point symmetry of the
-        `final relaxed` interstitial site when placed in the (unrelaxed) bulk
+        `relaxed` interstitial site when placed in the (unrelaxed) bulk
         structure. The degeneracy factor is used in the calculation of
         defect/carrier concentrations and Fermi level behaviour (e.g.
         https://doi.org/10.1038/s41578-025-00879-y,
@@ -3096,23 +3632,16 @@ class DefectThermodynamics(MSONable):
                 strings (and keep as ``int``\s and ``float``\s instead).
                 (default: ``False``)
             symprec (float):
-                Symmetry precision to use for determining symmetry operations
-                and thus point symmetries with ``spglib``, for the `relaxed`
-                defect supercell. Default in ``doped`` is ``0.1`` which matches
-                that used by the ``Materials Project`` and is larger than the
-                ``pymatgen`` default of ``0.01`` to account for residual
-                structural noise in relaxed defect supercells. If set, then
-                site symmetries & degeneracies will be re-parsed/computed even
-                if already present in the ``DefectEntry`` object
-                ``calculation_metadata``.
+                Distance tolerance (in Å) for `relaxed` defect point symmetry
+                determination (see |point_symmetry_from_defect_entry|).
+                Default in ``doped`` is ``0.1`` which matches that used by the
+                ``Materials Project`` and is larger than the ``pymatgen``
+                default of ``0.01`` to account for residual structural noise in
+                relaxed defect supercells. If set, then site symmetries &
+                degeneracies will be re-parsed/computed even if already present
+                in the |DefectEntry| object ``calculation_metadata``.
                 You may want to adjust for your system (e.g. if there are very
-                slight octahedral distortions etc.). If
-                ``fixed_symprec_and_dist_tol_factor`` is ``False`` (default),
-                this value will be automatically adjusted (up to 10x, down to
-                0.1x) until the identified equivalent sites from ``spglib``
-                have consistent point group symmetries. Setting ``verbose`` to
-                ``True`` will print information on the trialled ``symprec``
-                (and ``dist_tol_factor`` values).
+                slight octahedral distortions etc.).
                 (Default: None)
             bulk_symprec (float):
                 Symmetry precision to use for determining symmetry operations
@@ -3122,22 +3651,15 @@ class DefectThermodynamics(MSONable):
                 for your system (e.g. if there are very slight octahedral
                 distortions etc.). If set, then site symmetries & degeneracies
                 will be re-parsed/computed even if already present in the
-                ``DefectEntry`` object ``calculation_metadata``.
-                If ``fixed_symprec_and_dist_tol_factor`` is ``False``
-                (default), this value will be automatically adjusted (up to
-                10x, down to 0.1x) until the identified equivalent sites from
-                ``spglib`` have consistent point group symmetries. Setting
-                ``verbose`` to ``True`` will print information on the trialled
-                ``symprec`` (and ``dist_tol_factor`` values).
-                (Default: None)
+                |DefectEntry| object ``calculation_metadata``. (Default: None)
             **kwargs:
                 Additional keyword arguments to pass to
                 ``get_all_equiv_sites`` /
                 ``get_equiv_frac_coords_in_primitive``, such as
-                ``dist_tol_factor``, ``fixed_symprec_and_dist_tol_factor``, and
-                ``verbose``, and/or ``Defect`` initialization (such as
-                ``oxi_state``, ``multiplicity``, ``dist_tol_factor``) in the
-                ``defect_and_info_from_structures`` function.
+                ``dist_tol_factor`` and ``verbose``, and/or |Defect|
+                initialization (such as ``oxi_state``, ``multiplicity``,
+                ``dist_tol_factor``) in the ``defect_and_info_from_structures``
+                function.
 
         Returns:
             ``pandas`` ``DataFrame``
@@ -3153,7 +3675,7 @@ class DefectThermodynamics(MSONable):
                     len(get_primitive_structure(defect_entry.defect.structure))  # spglib primitive
                     / len(defect_entry.defect.structure)
                 )  # ensure multiplicity corresponds to unit cell (which it should by default anyway,
-                # now that parsed ``Defect``s are defined in the primitive unit cell)
+                # now that parsed |Defect|s are defined in the primitive unit cell)
 
             except Exception:
                 multiplicity_per_unit_cell = "N/A"
@@ -3177,16 +3699,10 @@ class DefectThermodynamics(MSONable):
                 }
             )
 
-        if any(
-            defect_entry.calculation_metadata.get("periodicity_breaking_supercell", False)
-            for defect_entry in self.defect_entries.values()
-        ):
-            warnings.warn(_orientational_degeneracy_warning)
-
         symmetry_df = pd.DataFrame(table_list)
 
         if not skip_formatting:
-            symmetry_df["q"] = symmetry_df["q"].apply(lambda x: f"{'+' if x > 0 else ''}{x}")
+            symmetry_df["q"] = symmetry_df["q"].apply(_signed_charge)
 
         return symmetry_df.set_index(["Defect", "q"])
 
@@ -3198,7 +3714,7 @@ class DefectThermodynamics(MSONable):
         prints an info message to the user.
         """
         if fermi_level is None:
-            fermi_level = 0.5 * self.band_gap  # type: ignore
+            fermi_level = 0.5 * (self.band_gap or 0)
             print(
                 f"Fermi level was not set, so using mid-gap Fermi level (E_g/2 = {fermi_level:.2f} eV "
                 f"relative to the VBM)."
@@ -3212,7 +3728,7 @@ class DefectThermodynamics(MSONable):
                 entry.sc_entry.composition if entry.sc_entry else entry.bulk_entry.composition
                 for entry in self.defect_entries.values()
             ]
-            empty_el_dict = {el: 0 for el in {el.symbol for comp in all_comps for el in comp}}
+            empty_el_dict = dict.fromkeys({el.symbol for comp in all_comps for el in comp}, 0)
             chempots = {
                 "limits": {"No User Chemical Potentials": empty_el_dict},
                 "limits_wrt_el_refs": {"No User Chemical Potentials": empty_el_dict},
@@ -3237,7 +3753,7 @@ class DefectThermodynamics(MSONable):
     ) -> pd.DataFrame:
         r"""
         Compute the `equilibrium` concentrations (in cm^-3) for all
-        ``DefectEntry``\s in the ``DefectThermodynamics`` object, at a given
+        |DefectEntry|\s in the |DefectThermodynamics| object, at a given
         chemical potential limit, Fermi level and temperature, assuming the
         dilute limit approximation.
 
@@ -3264,8 +3780,7 @@ class DefectThermodynamics(MSONable):
         or maximising a target property (e.g. defect/carrier concentration),
         and also allowing greater control over constraints and approximations
         in defect concentration calculations (i.e. fixed/variable defect(s) and
-        charge states), which may be useful. See the ``FermiSolver`` tutorial:
-        https://doped.readthedocs.io/en/latest/fermisolver_tutorial.html
+        charge states), which may be useful. See the |FermiSolver tutorial|.
 
         Args:
             temperature (float):
@@ -3303,7 +3818,7 @@ class DefectThermodynamics(MSONable):
                   potential limit in the ``chempots`` dict.
                 - ``"X-rich"/"X-poor"`` where ``X`` is an element in the
                   system, in which case the most X-rich/poor limit will be used
-                  (e.g. "Li-rich").
+                  (e.g. "Li-rich") -- see |get_X_rich_poor_limit|.
                 - A key in the ``(self.)chempots["limits"]`` dictionary.
 
                 The latter two options can only be used if ``chempots`` is in
@@ -3334,11 +3849,11 @@ class DefectThermodynamics(MSONable):
             per_site (bool):
                 Whether to also return the concentrations as per-site
                 concentrations in percent (i.e. concentration divided by
-                ``DefectEntry.bulk_site_concentration``). (default: ``False``)
+                |bulk_site_concentration|). Default is ``False``.
             skip_formatting (bool):
                 Whether to skip formatting the defect charge states and
                 concentrations as strings (and keep as ``int``\s and
-                ``float``\s instead). (default: ``False``)
+                ``float``\s instead). Default is ``False``.
             site_competition (bool | str):
                 If ``True`` (default), uses the updated Fermi-Dirac-like
                 formula for defect concentrations, which accounts for defect
@@ -3368,151 +3883,232 @@ class DefectThermodynamics(MSONable):
 
         Returns:
             ``pandas`` ``DataFrame`` of defect concentrations (and formation
-            energies) for each ``DefectEntry`` in the ``DefectThermodynamics``
+            energies) for each |DefectEntry| in the |DefectThermodynamics|
             object.
         """
         fermi_level = self._get_and_set_fermi_level(fermi_level)
         chempots, el_refs = self._get_chempots(
             chempots, el_refs
         )  # returns self.chempots/self.el_refs if chempots is None
-        skip_formatting = skip_formatting or lean
-        per_site = per_site and not lean
-
-        energy_concentration_list = []
-
         chempots, limit = self._sanitise_chempots_for_concentrations(
             chempots, el_refs, limit
         )  # warns about chempots/limit choices if necessary
 
-        # Note: DataFrame initialisation from the list of dicts here actually ends up contributing a
-        # non-negligible compute cost (~10%), which could be made faster by using a dict of lists/arrays
-        # which is possible, but would make the code much less readable (e.g. for implementing site
-        # competition rescaling). Could be revisited if needed
-        for defect_name_wout_charge, defect_entry_list in self.all_entries.items():
-            for defect_entry in defect_entry_list:
-                formation_energy = defect_entry.formation_energy(
-                    chempots=chempots,
-                    limit=limit,
-                    el_refs=el_refs,
-                    fermi_level=fermi_level,
-                    vbm=defect_entry.calculation_metadata.get("vbm", self.vbm),
-                )
-                raw_concentration = defect_entry.equilibrium_concentration(
-                    chempots=chempots,
-                    limit=limit,
-                    el_refs=el_refs,
-                    fermi_level=fermi_level,
-                    vbm=defect_entry.calculation_metadata.get("vbm", self.vbm),
-                    temperature=temperature,
-                    per_site=False,  # only concentration in cm^-3 here
-                    formation_energy=formation_energy,  # reduce compute times
-                    site_competition=None if site_competition else False,
-                )  # use standard dilute limit here, rescaling with site competition below if ``True``
-                per_site_concentration = (
-                    raw_concentration / defect_entry.bulk_site_concentration
-                    if (site_competition or per_site)
-                    else None
-                )  # only calculate if needed
+        conc_data = self._vectorised_conc_fn(chempots, limit, el_refs, bool(site_competition))
+        return self._format_concentrations_df(
+            conc_data,
+            conc_data.conc_fn(fermi_level, temperature),
+            fermi_level,
+            per_charge,
+            per_site,
+            skip_formatting,
+            site_competition,
+            lean,
+        )
 
-                # this could be refactored if DefectEntry finding became a bottleneck (currently not)
-                cluster_number = next(
-                    k for k, v in self.clustered_defect_entries.items() if defect_entry in v
-                )
+    def _format_concentrations_df(
+        self,
+        conc_data: _VectorisedConcData,
+        concentrations: np.ndarray,
+        fermi_level: float,
+        per_charge: bool = True,
+        per_site: bool = False,
+        skip_formatting: bool = False,
+        site_competition: bool | str = True,
+        lean: bool = False,
+    ) -> pd.DataFrame:
+        """
+        Build the ``get_equilibrium_concentrations``-format ``DataFrame`` from
+        a ``_VectorisedConcData`` engine and the corresponding (row-matched)
+        array of defect ``concentrations`` (in cm^-3) -- separated from the
+        array computations so constrained-equilibrium (frozen defect) solvers
+        can rescale concentrations in ``numpy`` before formatting the output.
 
-                charge = (
-                    defect_entry.charge_state
-                    if skip_formatting
-                    else f"{'+' if defect_entry.charge_state > 0 else ''}{defect_entry.charge_state}"
-                )
-                energy_concentration_list.append(
-                    {
-                        "Defect": defect_name_wout_charge,
-                        "Charge": charge,
-                        "Concentration (cm^-3)": raw_concentration,
-                        "Formation Energy (eV)": round(formation_energy, 3),
-                        "Concentration (per site)": per_site_concentration,
-                        "Lattice Site Index": cluster_number,
-                    }
-                )
-
-        if site_competition:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                for cluster_number in self.clustered_defect_entries:
-                    matching_concentration_dicts = [
-                        concentration_dict
-                        for concentration_dict in energy_concentration_list
-                        if concentration_dict["Lattice Site Index"] == cluster_number
-                    ]
-                    summed_per_site_concentration = sum(
-                        concentration_dict["Concentration (per site)"]
-                        for concentration_dict in matching_concentration_dicts
-                    )
-                    for concentration_dict in matching_concentration_dicts:
-                        concentration_dict["Concentration (per site)"] /= 1 + summed_per_site_concentration
-                        concentration_dict["Concentration (cm^-3)"] /= 1 + summed_per_site_concentration
-
-        for concentration_dict in energy_concentration_list:
-            if not per_site:
-                concentration_dict.pop("Concentration (per site)")
-
-            if lean:  # pop formation energy (& per-site conc, site idx) for pd.DataFrame init speed
-                concentration_dict.pop("Formation Energy (eV)")
-
-            if lean or not isinstance(site_competition, str):
-                concentration_dict.pop("Lattice Site Index")
-
-        conc_df = pd.DataFrame(energy_concentration_list)
+        See ``get_equilibrium_concentrations`` for argument descriptions.
+        """
+        skip_formatting = skip_formatting or lean
+        per_site = per_site and not lean
         # Note that in concentration / FermiSolver functions, we avoid altering the output ordering and
-        # try to just use the DefectThermodynamics entry ordering (which is already controlled) as is
+        # try to just use the ``DefectThermodynamics`` entry ordering (which is already controlled) as is
 
-        conc_columns = [col for col in conc_df.columns if "Concentration" in col]
-        if per_charge:
-            if lean:
-                return conc_df  # Defect/Charge not set as index w/lean=True & per_charge=False, for speed
+        # shared columns, in output column order; ``lean`` skips all but the raw concentrations:
+        data: dict[str, Any] = {"Concentration (cm^-3)": concentrations}
+        if not lean:
+            data["Formation Energy (eV)"] = np.round(conc_data.formation_energies(fermi_level), 3)
+        if per_site:
+            data["Concentration (per site)"] = concentrations / conc_data.site_concs
+        if not lean and isinstance(site_competition, str):  # "verbose"; include lattice site indices
+            data["Lattice Site Index"] = conc_data.cluster_keys
 
-            conc_col = next(iter(conc_columns))  # either conc col can be used, this is cm^-3 as it's 1st
-            conc_df["Charge State Population"] = conc_df[conc_col] / conc_df.groupby("Defect")[
-                conc_col
-            ].transform("sum")
-            conc_df["Charge State Population"] = conc_df["Charge State Population"].apply(
-                lambda x: f"{x:.2%}"
+        if per_charge and not lean:  # (Defect, Charge)-indexed output; built directly with MultiIndex
+            with np.errstate(divide="ignore", invalid="ignore"):
+                populations = (  # charge state populations as fractions of Defect total concentrations:
+                    concentrations / conc_data.defect_totals(concentrations)[conc_data.entry_to_defect]
+                )
+            data["Charge State Population"] = [f"{x:.2%}" for x in populations]
+            index = _conc_multiindex(conc_data.names, tuple(conc_data.formatted_charges(skip_formatting)))
+            conc_df = pd.DataFrame(data, index=index)
+
+        else:  # lean (unindexed) and/or grouped-by-defect output; Defect/Charge needed as columns:
+            conc_df = pd.DataFrame(
+                {"Defect": conc_data.names, "Charge": conc_data.formatted_charges(skip_formatting), **data}
             )
-            conc_df = conc_df.set_index(["Defect", "Charge"])
-
-        else:  # group by defect and sum concentrations:
+            if per_charge:  # lean; Defect/Charge not set as index, for speed
+                return conc_df
             conc_df = _group_defect_charge_state_concentrations(conc_df)
 
-        for conc_col in conc_columns:
-            conc_df[conc_col] = conc_df[conc_col].apply(
-                lambda x, conc_col=conc_col: _format_concentration(
-                    x,
-                    per_site=("per site" in conc_col),
-                    skip_formatting=skip_formatting,
+        conc_columns = [col for col in conc_df.columns if "Concentration" in col]
+
+        if not skip_formatting:
+            for conc_col in conc_columns:
+                conc_df[conc_col] = conc_df[conc_col].apply(
+                    lambda x, conc_col=conc_col: _format_concentration(
+                        x,
+                        per_site=("per site" in conc_col),
+                        skip_formatting=skip_formatting,
+                    )
                 )
-            )
 
         return conc_df
 
+    def _vectorised_conc_fn(
+        self,
+        chempots: dict | None,
+        limit: str | None,
+        el_refs: dict | None,
+        site_competition: bool = True,
+    ) -> _VectorisedConcData:
+        """
+        Build the vectorised defect concentration computation engine:
+        per-entry arrays and a ``conc_fn(fermi_level, temperature)`` function,
+        backing both ``get_equilibrium_concentrations`` and charge-neutrality
+        root-finding (``brentq``) objectives of the Fermi-solving methods.
+
+        Exploits the fact that defect formation energies are exactly linear in
+        the Fermi level (slope = charge state): per-entry charge states,
+        formation energies at the VBM, degeneracy prefactors, bulk site
+        concentrations and site-cluster indices are precomputed `once`, after
+        which each concentration evaluation is a handful of ``numpy``
+        operations on small arrays -- rather than per-entry Python loops.
+
+        ``chempots``/``limit`` are expected to be pre-sanitised by the caller
+        (via ``_sanitise_chempots_for_concentrations``).
+
+        Returns:
+            _VectorisedConcData:
+                Per-entry arrays (charge states, defect names, formation
+                energies at the VBM, bulk site concentrations, site-cluster
+                keys) and ``conc_fn(fermi_level, temperature)`` returning the
+                corresponding array of defect concentrations (in cm^-3), all
+                in ``all_entries`` iteration (row) order.
+        """
+        abs_chempots = _get_abs_chempots(chempots, el_refs, limit)  # single-limit abs (e.g. DFT) chempots
+        # build reverse lookup for cluster numbers keyed by ``id(entry)`` rather than the entry itself:
+        entry_to_cluster = {id(e): k for k, v in self.clustered_defect_entries.items() for e in v}
+        cluster_idx = {k: i for i, k in enumerate(self.clustered_defect_entries)}  # keys can be int/str
+        names, entries = zip(
+            *[(name, entry) for name, entry_list in self.all_entries.items() for entry in entry_list],
+            strict=False,
+        )
+        for entry in entries:
+            entry._parse_and_set_symmetries_and_degeneracies()  # ensure degeneracy factors are set
+        charges = np.array([entry.charge_state for entry in entries], dtype=float)
+        vbm_energies = np.array(  # formation energies at the VBM (Fermi level = 0); per-entry VBM...
+            [  # ...references handled as in the per-entry ``formation_energy`` API:
+                entry._formation_energy(
+                    abs_chempots, fermi_level=0, vbm=entry.calculation_metadata.get("vbm", self.vbm)
+                )
+                for entry in entries
+            ]
+        )
+        degeneracies = np.array(  # degeneracy prefactor g, as in ``equilibrium_concentration``:
+            [
+                np.prod(list(entry.degeneracy_factors.values())) if entry.degeneracy_factors else 1
+                for entry in entries
+            ],
+            dtype=float,
+        )
+        site_concs = np.array([entry.bulk_site_concentration for entry in entries])
+        cluster_keys = [entry_to_cluster[id(entry)] for entry in entries]
+        clusters = np.array([cluster_idx[key] for key in cluster_keys])
+
+        def conc_fn(fermi_level: float, temperature: float) -> np.ndarray:
+            with np.errstate(over="ignore", invalid="ignore"):
+                per_site = DefectEntry._dilute_per_site_concentration(  # dilute-limit per-site concs, ...
+                    vbm_energies + charges * fermi_level,  # ...floored at 1e-150 for numerical stability
+                    temperature,
+                    degeneracies,
+                )
+                if site_competition:  # rescale by (1 + summed per-site concentration) per site cluster:
+                    cluster_sums = np.bincount(clusters, per_site, minlength=len(cluster_idx))
+                    per_site = per_site / (1 + cluster_sums[clusters])
+                else:
+                    per_site = np.minimum(per_site, 1)  # cap at 100% site occupation
+            return site_concs * per_site
+
+        defect_names, entry_to_defect = np.unique(names, return_inverse=True)  # per-defect (over charges)
+        return _VectorisedConcData(
+            charges, names, vbm_energies, site_concs, cluster_keys, conc_fn, defect_names, entry_to_defect
+        )
+
+    def _solve_neutral_fermi_level(
+        self,
+        conc_data: _VectorisedConcData,
+        temperature: float,
+        fermi_dos: FermiDos,
+        dopant_charge_conc: float = 0.0,
+        fixed_totals: np.ndarray | None = None,
+        bracket: float = 4.0,
+    ) -> float:
+        """
+        Solve for the Fermi level (in eV relative to ``self.vbm``, searched
+        within ``bracket`` eV of the band edges) which gives charge neutrality,
+        for defect concentrations given by the vectorised engine ``conc_data``
+        (from ``_vectorised_conc_fn``) and carrier concentrations from
+        ``fermi_dos``, at ``temperature``.
+
+        ``fixed_totals`` (if given) fixes each defect's total concentration
+        (ordered as ``defect_names``) via ``rescale_to_totals`` -- i.e. the
+        constrained equilibrium (frozen-defect) solve. ``dopant_charge_conc``
+        is a fixed charge concentration (``q * [dopant]``, in cm^-3) added to
+        the charge neutrality condition (i.e. effective dopant concentration).
+        """
+        assert isinstance(self.band_gap, float)  # typing
+        vbm = cast("float", self.vbm)  # typing; local var so narrowing holds in _get_total_q closure
+
+        def _get_total_q(fermi_level: float) -> float:
+            # ``nansum`` guards against ``inf/inf`` site-competition NaNs from (unphysical) overflowed
+            # concentrations at extreme Fermi levels (e.g. bracket edges here):
+            concs = conc_data.conc_fn(fermi_level, temperature)
+            if fixed_totals is not None:  # constrained (frozen-defect) equilibrium; rescale each charge...
+                concs = conc_data.rescale_to_totals(concs, fixed_totals)  # ...state to the fixed totals
+            qd_tot = np.nansum(conc_data.charges * concs) + dopant_charge_conc
+            return qd_tot + fermi_dos.get_doping(fermi_level=fermi_level + vbm, temperature=temperature)
+
+        return brentq(_get_total_q, -bracket, self.band_gap + bracket)
+
     def _parse_fermi_dos(
-        self, bulk_dos: PathLike | Vasprun | FermiDos | None = None, skip_dos_check: bool = False
+        self,
+        bulk_dos: PathLike | FermiDos | Any = None,
+        skip_dos_check: bool = False,
+        calculator: str | None = None,
     ) -> FermiDos | None:
         if bulk_dos is None:
             return None
 
-        fdos = None
+        calculator_name: str = calculator or getattr(self, "calculator", None) or "vasp"
 
         if isinstance(bulk_dos, FermiDos):
+            if skip_dos_check:  # skip the (~ms-scale) VBM/gap re-determination
+                return bulk_dos
+
             fdos = bulk_dos
             # most similar settings to Vasprun.eigenvalue_band_properties:
             fdos_vbm = fdos.get_cbm_vbm(tol=1e-4, abs_tol=True)[1]  # tol 1e-4 is lowest possible, as VASP
             fdos_band_gap = fdos.get_gap(tol=1e-4, abs_tol=True)  # rounds the DOS outputs to 4 dp
 
-        if isinstance(bulk_dos, PathLike):
-            bulk_dos = get_vasprun(bulk_dos, parse_dos=True)  # converted to fdos in next block
-
-        if isinstance(bulk_dos, Vasprun):  # either supplied Vasprun or parsed from string there
-            fdos_band_gap, _cbm, fdos_vbm, _ = bulk_dos.eigenvalue_band_properties
-            fdos = get_fermi_dos(bulk_dos)
+        else:  # path to (or already-parsed) DOS calculation outputs; parse with calculator backend:
+            fdos, fdos_vbm, fdos_band_gap = get_backend(calculator_name).get_fermi_dos(bulk_dos)
 
         if (
             fdos
@@ -3524,8 +4120,9 @@ class DefectThermodynamics(MSONable):
                 f"The {mismatching} of the bulk DOS calculation (VBM = {fdos_vbm:.2f} eV, band gap = "
                 f"{fdos_band_gap:.2f} eV) differs by >0.05 eV from `DefectThermodynamics.vbm/gap` "
                 f"(VBM = {self.vbm:.2f} eV, band gap = {self.band_gap:.2f} eV; which are taken from the "
-                f"bulk supercell calculation by default, unless `bulk_band_gap_vr` is set during defect "
-                f"parsing). This can cause inaccuracies in thermodynamics & concentration analyses; see "
+                f"bulk supercell calculation by default, unless `bulk_band_gap_outputs` is set during "
+                f"defect parsing). This can cause inaccuracies in thermodynamics & concentration "
+                f"analyses; see "
                 f"https://doped.readthedocs.io/en/latest/Tips.html#density-of-states-dos-calculations "
                 f"for advice.\n"
                 f"Note that the Fermi level will be always referenced to `DefectThermodynamics.vbm`!"
@@ -3553,7 +4150,7 @@ class DefectThermodynamics(MSONable):
 
         Note that the returned Fermi level is given relative to ``self.vbm``,
         which is the VBM eigenvalue of the bulk supercell calculation by
-        default, unless ``bulk_band_gap_vr`` is set during defect parsing.
+        default, unless ``bulk_band_gap_outputs`` is set during defect parsing.
 
         Note that this assumes `equilibrium` defect concentrations!
         ``DefectThermodynamics.get_fermi_level_and_concentrations()`` can
@@ -3581,14 +4178,13 @@ class DefectThermodynamics(MSONable):
         maximising a target property (e.g. defect/carrier concentration), and
         also allowing greater control over constraints and approximations in
         defect concentration calculations (i.e. fixed/variable defect(s) and
-        charge states), which may be useful. See the ``FermiSolver`` tutorial:
-        https://doped.readthedocs.io/en/latest/fermisolver_tutorial.html
+        charge states), which may be useful. See the |FermiSolver tutorial|.
 
         Args:
-            bulk_dos (FermiDos or Vasprun or PathLike):
+            bulk_dos (FermiDos or |Vasprun| or PathLike):
                 ``pymatgen`` ``FermiDos`` for the bulk electronic density of
                 states (DOS), for calculating carrier concentrations.
-                Alternatively, can be a ``pymatgen`` ``Vasprun`` object or path
+                Alternatively, can be a ``pymatgen`` |Vasprun| object or path
                 to the ``vasprun.xml(.gz)`` output of a bulk DOS calculation in
                 VASP -- however this will be much slower when looping over many
                 conditions as it will re-parse the DOS each time! (So
@@ -3602,8 +4198,8 @@ class DefectThermodynamics(MSONable):
                 ``NEDOS`` (>3000) and ``ISMEAR = -5`` (tetrahedron smearing)
                 are recommended for best convergence (wrt `k`-point sampling)
                 in VASP. Consistent functional settings should be used for the
-                bulk DOS and defect supercell calculations. See
-                https://doped.readthedocs.io/en/latest/Tips.html#density-of-states-dos-calculations
+                bulk DOS and defect supercell calculations. See the
+                |DOS Calculations| section.
 
                 ``bulk_dos`` can also be left as ``None`` (default), if it has
                 previously been provided and parsed, and thus is set as the
@@ -3644,7 +4240,7 @@ class DefectThermodynamics(MSONable):
                   potential limit in the ``chempots`` dict.
                 - ``"X-rich"/"X-poor"`` where ``X`` is an element in the
                   system, in which case the most X-rich/poor limit will be used
-                  (e.g. "Li-rich").
+                  (e.g. "Li-rich") -- see |get_X_rich_poor_limit|.
                 - A key in the ``(self.)chempots["limits"]`` dictionary.
 
                 The latter two options can only be used if ``chempots`` is in
@@ -3717,32 +4313,17 @@ class DefectThermodynamics(MSONable):
         chempots, limit = self._sanitise_chempots_for_concentrations(
             chempots, el_refs, limit
         )  # warns about chempots/limit choices if necessary
+        if self.check_compatibility:  # re-check on the sanitised chempots (e.g. set to all-zero when...
+            self._check_bulk_chempots_compatibility(chempots)  # ...none supplied), warning if incompatible
 
-        def _get_total_q(fermi_level):
-            conc_df = self.get_equilibrium_concentrations(
-                chempots=chempots,
-                limit=limit,
-                el_refs=el_refs,
-                temperature=temperature,
-                fermi_level=fermi_level,
-                site_competition=site_competition,
-                lean=True,
-            )
-            # add effective dopant concentration if supplied:
-            conc_df = _add_effective_dopant_concentration(conc_df, effective_dopant_concentration)
-            # Defect/Charge not set as index w/lean=True & per_charge=False, for speed
-            qd_tot = (conc_df["Charge"] * conc_df["Concentration (cm^-3)"]).sum()
-            qd_tot += get_doping(
-                fermi_dos=self.bulk_dos, fermi_level=fermi_level + self.vbm, temperature=temperature
-            )
-            return qd_tot
-
-        assert isinstance(self.band_gap, float)  # typing
-        assert isinstance(self.vbm, float)  # typing
-        eq_fermi_level: float = brentq(_get_total_q, -4.0, self.band_gap + 4.0)
+        conc_data = self._vectorised_conc_fn(chempots, limit, el_refs, bool(site_competition))
+        eq_fermi_level = self._solve_neutral_fermi_level(
+            conc_data, temperature, self.bulk_dos, effective_dopant_concentration or 0.0
+        )
 
         if return_concs:
-            e_conc, h_conc = get_e_h_concs(self.bulk_dos, eq_fermi_level + self.vbm, temperature)
+            assert isinstance(self.vbm, float)  # typing
+            e_conc, h_conc = self.bulk_dos.get_e_h_concs(eq_fermi_level + self.vbm, temperature)
             return eq_fermi_level, e_conc, h_conc
 
         return eq_fermi_level
@@ -3755,6 +4336,8 @@ class DefectThermodynamics(MSONable):
         chempots: dict | None = None,
         limit: str | None = None,
         el_refs: dict | None = None,
+        delta_VBM: float | Callable = 0.0,
+        delta_CBM: float | Callable = 0.0,
         delta_gap: float | Callable = 0.0,
         per_charge: bool = True,
         per_site: bool = False,
@@ -3792,16 +4375,16 @@ class DefectThermodynamics(MSONable):
         is fixed to this value, but that the relative populations of defect
         charge states (and the Fermi level) can re-equilibrate at the lower
         (room) temperature. See https://doi.org/10.1038/s41578-025-00879-y
-        (brief discussion), https://doi.org/10.1016/j.cpc.2019.06.017 (detailed)
-        and ``doped`` tutorials for more information. In certain
+        (brief discussion), https://doi.org/10.1016/j.cpc.2019.06.017
+        (detailed) and ``doped`` tutorials for more information. In certain
         cases (such as Li-ion battery materials or extremely slow charge
         capture/emission), these approximations may have to be adjusted such
         that some defects/charge states are considered fixed and some are
         allowed to re-equilibrate (e.g. highly mobile Li vacancies /
         interstitials). The ``FermiSolver`` class can be used in these cases
         for more fine-grained control over constraints and approximations in
-        defect concentration calculations, as demonstrated in the tutorial:
-        https://doped.readthedocs.io/en/latest/fermisolver_tutorial.html
+        defect concentration calculations, as demonstrated in the
+        |FermiSolver tutorial|.
 
         Note that different defect entries (different charge states, and/or
         ground and metastable states (different spin or geometries); e.g.
@@ -3831,10 +4414,10 @@ class DefectThermodynamics(MSONable):
         defect/carrier concentration), which may be useful -- see tutorial.
 
         Args:
-            bulk_dos (FermiDos or Vasprun or PathLike):
+            bulk_dos (FermiDos or |Vasprun| or PathLike):
                 ``pymatgen`` ``FermiDos`` for the bulk electronic density of
                 states (DOS), for calculating carrier concentrations.
-                Alternatively, can be a ``pymatgen`` ``Vasprun`` object or path
+                Alternatively, can be a ``pymatgen`` |Vasprun| object or path
                 to the ``vasprun.xml(.gz)`` output of a bulk DOS calculation in
                 VASP -- however this will be much slower when looping over many
                 conditions as it will re-parse the DOS each time! (So
@@ -3848,8 +4431,8 @@ class DefectThermodynamics(MSONable):
                 ``NEDOS`` (>3000) and ``ISMEAR = -5`` (tetrahedron smearing)
                 are recommended for best convergence (wrt `k`-point sampling)
                 in VASP. Consistent functional settings should be used for the
-                bulk DOS and defect supercell calculations. See
-                https://doped.readthedocs.io/en/latest/Tips.html#density-of-states-dos-calculations
+                bulk DOS and defect supercell calculations. See the
+                |DOS Calculations| section.
 
                 ``bulk_dos`` can also be left as ``None`` (default), if it has
                 previously been provided and parsed, and thus is set as the
@@ -3900,7 +4483,7 @@ class DefectThermodynamics(MSONable):
                   potential limit in the ``chempots`` dict.
                 - ``"X-rich"/"X-poor"`` where ``X`` is an element in the
                   system, in which case the most X-rich/poor limit will be used
-                  (e.g. "Li-rich").
+                  (e.g. "Li-rich") -- see |get_X_rich_poor_limit|.
                 - A key in the ``(self.)chempots["limits"]`` dictionary.
 
                 The latter two options can only be used if ``chempots`` is in
@@ -3919,18 +4502,32 @@ class DefectThermodynamics(MSONable):
                 the same input options) to set the default elemental reference
                 energies for all calculations.
                 (Default: None)
+            delta_VBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the VBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``fermi_dos`` (rigidly shifting the valence band)
+                while defect levels remain fixed. Can be a value or a function
+                of annealing temperature, e.g. ``lambda T: -2e-4*T``. Default
+                is ``0.0`` (no VBM shift).
+            delta_CBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the CBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``fermi_dos`` (rigidly shifting the conduction
+                band) while defect levels remain fixed. Can be a value or a
+                function of annealing temperature, e.g. ``lambda T: -2e-4*T``.
+                Default is ``0.0`` (no CBM shift).
             delta_gap (float | Callable):
-                Change in band gap (in eV) of the host material at the
-                annealing temperature (e.g. due to thermal renormalisation),
-                relative to the original band gap of the ``FermiDos`` object
-                (assumed to correspond to the quenched temperature). If set,
-                applies a scissor correction to ``fermi_dos`` which
-                re-normalises the band gap symmetrically about the VBM and CBM
-                (i.e. assuming equal up/downshifts of the band-edges around
-                their original eigenvalues) while the defect levels remain
-                fixed. Can be a value (in eV), or a function with annealing
-                temperature as input; e.g. ``lambda T: -1e-6*500**2``.
-                Default is 0 (no gap shifting).
+                (Deprecated, to be removed in v4.1; use ``delta_VBM``/
+                ``delta_CBM`` instead.) Change in band gap (in eV) of the
+                host material at the annealing temperature, assuming symmetric
+                renormalisation about the VBM and CBM (i.e. assuming equal
+                up/downshifts of the band-edges around their original
+                eigenvalues -> ``delta_VBM = -delta_gap/2``,
+                ``delta_CBM = +delta_gap/2``. Default is ``0.0`` (no shift).
+                ``delta_VBM`` and ``delta_CBM`` take priority over
+                ``delta_gap``.
             per_charge (bool):
                 Whether to break down the defect concentrations into individual
                 defect charge states (e.g. ``v_Cd_0``, ``v_Cd_-1``, ``v_Cd_-2``
@@ -3938,15 +4535,18 @@ class DefectThermodynamics(MSONable):
             per_site (bool):
                 Whether to also return the concentrations as per-site
                 concentrations in percent (i.e. concentration divided by
-                ``DefectEntry.bulk_site_concentration``). (default: ``False``)
+                |bulk_site_concentration|). Default is ``False``.
             skip_formatting (bool):
                 Whether to skip formatting the defect charge states and
                 concentrations as strings (and keep as ``int``\s and
-                ``float``\s instead). (default: ``False``)
+                ``float``\s instead). Default is ``False``.
             return_annealing_values (bool):
                 If True, also returns the Fermi level, electron and hole
                 concentrations and defect concentrations at the annealing
-                temperature. (default: ``False``)
+                temperature. The Fermi level is given with respect to
+                ``DefectThermodynamics.vbm`` (i.e. the quenched VBM, same
+                reference as the returned (quenched) Fermi level). Default is
+                ``False``.
             effective_dopant_concentration (float):
                 Fixed concentration (in cm^-3) of an arbitrary dopant/impurity
                 in the material to include in the charge neutrality condition,
@@ -3978,9 +4578,10 @@ class DefectThermodynamics(MSONable):
                 output ``DataFrame``.
             **kwargs:
                 Additional keyword arguments to pass to ``scissor_dos`` (if
-                ``delta_gap`` is not 0) or ``_parse_fermi_dos``
-                (``skip_dos_check``; to skip the warning about the DOS VBM
-                differing from ``self.vbm`` by >0.05 eV; default is ``False``).
+                ``delta_VBM``, ``delta_CBM`` or ``delta_gap`` are not 0) or
+                ``_parse_fermi_dos`` (``skip_dos_check``; to skip the warning
+                about the DOS VBM differing from ``self.vbm`` by >0.05 eV;
+                default is ``False``).
 
         Returns:
             Predicted quenched Fermi level (in eV from the VBM (``self.vbm``)),
@@ -4007,8 +4608,6 @@ class DefectThermodynamics(MSONable):
                 "`DefectThermodynamics.bulk_dos`, which is required for calculating carrier "
                 "concentrations and solving for Fermi level position."
             )
-        orig_fermi_dos = deepcopy(self.bulk_dos)  # can get modified during annealing loops
-
         chempots, el_refs = self._get_chempots(
             chempots, el_refs
         )  # returns self.chempots/self.el_refs if chempots is None
@@ -4016,52 +4615,34 @@ class DefectThermodynamics(MSONable):
         chempots, limit = self._sanitise_chempots_for_concentrations(
             chempots, el_refs, limit
         )  # warns about chempots/limit choices if necessary
+        if self.check_compatibility:  # re-check on the sanitised chempots (e.g. set to all-zero when...
+            self._check_bulk_chempots_compatibility(chempots)  # ...none supplied), warning if incompatible
 
         annealing_dos = (
             self.bulk_dos
-            if delta_gap == 0
+            if all(i == 0 for i in [delta_VBM, delta_CBM, delta_gap])
             else scissor_dos(
-                delta_gap if not callable(delta_gap) else delta_gap(annealing_temperature),
-                self.bulk_dos,
+                dos=self.bulk_dos,
+                delta_gap=delta_gap if not callable(delta_gap) else delta_gap(annealing_temperature),
+                delta_VBM=delta_VBM if not callable(delta_VBM) else delta_VBM(annealing_temperature),
+                delta_CBM=delta_CBM if not callable(delta_CBM) else delta_CBM(annealing_temperature),
                 verbose=kwargs.get("verbose", False),
                 tol=kwargs.get("tol", 1e-8),
             )
         )
 
-        annealing_fermi_level = self.get_equilibrium_fermi_level(
-            annealing_dos,
-            chempots=chempots,
-            limit=limit,
-            el_refs=el_refs,
-            temperature=annealing_temperature,
-            return_concs=False,
-            skip_dos_check=True,  # already warned if necessary
-            effective_dopant_concentration=effective_dopant_concentration,
-            site_competition=bool(site_competition),
+        conc_data = self._vectorised_conc_fn(chempots, limit, el_refs, bool(site_competition))
+        dopant_charge_conc = effective_dopant_concentration or 0.0  # already = q * concentration
+        annealing_fermi_level = self._solve_neutral_fermi_level(
+            conc_data, annealing_temperature, annealing_dos, dopant_charge_conc
         )
-        assert not isinstance(annealing_fermi_level, tuple)  # float w/ return_concs=False, for typing
-        self._bulk_dos = orig_fermi_dos  # reset to original DOS for quenched calculations
 
-        annealing_defect_concentrations = self.get_equilibrium_concentrations(
-            chempots=chempots,
-            limit=limit,
-            el_refs=el_refs,
-            fermi_level=annealing_fermi_level,  # type: ignore
-            temperature=annealing_temperature,
-            per_charge=False,  # give total concentrations for each defect
-            site_competition=site_competition,
-            lean=True,
-        )
-        annealing_defect_concentrations = _add_effective_dopant_concentration(
-            annealing_defect_concentrations, effective_dopant_concentration
-        )  # add effective dopant concentration if supplied
-        total_concentrations = dict(  # {Defect: Total Concentration (cm^-3)}
-            zip(
-                annealing_defect_concentrations.index,  # index is Defect name, when per_charge=False
-                annealing_defect_concentrations["Concentration (cm^-3)"],
-                strict=False,
-            )
-        )
+        annealing_concs = conc_data.conc_fn(annealing_fermi_level, annealing_temperature)
+        fixed_totals = conc_data.defect_totals(annealing_concs)  # total concentration of each defect at...
+        # ...the annealing temperature, held fixed in the frozen defect approximation:
+        total_concentrations = dict(zip(conc_data.defect_names, fixed_totals, strict=True))
+        if effective_dopant_concentration is not None:
+            total_concentrations["Dopant"] = abs(effective_dopant_concentration)
 
         get_constrained_concentrations = partial(
             self._get_constrained_concentrations,
@@ -4076,31 +4657,21 @@ class DefectThermodynamics(MSONable):
             effective_dopant_concentration=effective_dopant_concentration,
             site_competition=site_competition,
             lean=False,
+            conc_data=conc_data,
         )
 
-        def _get_constrained_total_q(fermi_level):
-            conc_df = get_constrained_concentrations(
-                fermi_level, per_charge=True, per_site=False, skip_formatting=True, lean=True
-            )
-            # Defect/Charge not set as index w/lean=True (default), for speed
-            qd_tot = (conc_df["Charge"] * conc_df["Concentration (cm^-3)"]).sum()
-            return qd_tot + get_doping(  # use orig fermi dos for quenched temperature
-                fermi_dos=orig_fermi_dos,
-                fermi_level=fermi_level + self.vbm,
-                temperature=quenched_temperature,
-            )
-
-        assert isinstance(self.band_gap, float)  # typing
         assert isinstance(self.vbm, float)  # typing
-        eq_fermi_level: float = brentq(_get_constrained_total_q, -10.0, self.band_gap + 10.0)
-        e_conc, h_conc = get_e_h_concs(orig_fermi_dos, eq_fermi_level + self.vbm, quenched_temperature)
+        eq_fermi_level = self._solve_neutral_fermi_level(  # constrained solve at quenched temperature,
+            conc_data, quenched_temperature, self.bulk_dos, dopant_charge_conc, fixed_totals, bracket=10.0
+        )  # with the unscissored DOS and each defect's total fixed to its annealing value
+        e_conc, h_conc = self.bulk_dos.get_e_h_concs(eq_fermi_level + self.vbm, quenched_temperature)
         conc_df = get_constrained_concentrations(eq_fermi_level)  # not lean for output
 
         if not return_annealing_values:
             return (eq_fermi_level, e_conc, h_conc, conc_df)
 
-        annealing_e_conc, annealing_h_conc = get_e_h_concs(
-            annealing_dos, annealing_fermi_level + self.vbm, annealing_temperature
+        annealing_e_conc, annealing_h_conc = annealing_dos.get_e_h_concs(
+            annealing_fermi_level + self.vbm, annealing_temperature
         )
         annealing_defect_concentrations = get_constrained_concentrations(
             annealing_fermi_level, temperature=annealing_temperature
@@ -4117,6 +4688,22 @@ class DefectThermodynamics(MSONable):
             annealing_defect_concentrations,
         )
 
+    def get_quenched_fermi_level_and_concentrations(self, *args, **kwargs):
+        r"""
+        Deprecated alias for :meth:`get_fermi_level_and_concentrations`.
+
+        .. deprecated:: 4.0
+            Use :meth:`get_fermi_level_and_concentrations` instead; this name will be removed in v4.1.
+        """
+        warnings.warn(
+            "`DefectThermodynamics.get_quenched_fermi_level_and_concentrations` is deprecated "
+            "and will be removed in the next minor release (v4.1); use "
+            "`DefectThermodynamics.get_fermi_level_and_concentrations` instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.get_fermi_level_and_concentrations(*args, **kwargs)
+
     def _get_constrained_concentrations(
         self,
         fermi_level: float,
@@ -4131,6 +4718,7 @@ class DefectThermodynamics(MSONable):
         effective_dopant_concentration: float | None = None,
         site_competition: bool | str = True,
         lean: bool = True,
+        conc_data: _VectorisedConcData | None = None,
     ) -> pd.DataFrame:
         """
         Convenience method to calculate defect populations under constrained
@@ -4138,39 +4726,34 @@ class DefectThermodynamics(MSONable):
         ``total_concentrations``, which should be provided in the format:
         ``{defect name: concentration in cm^-3}``) and their relative charge
         state populations are re-calculated at the quenched temperature
-        (``temperature``).
+        (``temperature``). A pre-built vectorised concentration engine (built
+        with matching, pre-sanitised chempots) can be provided as
+        ``conc_data``, to avoid re-building it.
 
         See ``DefectThermodynamics.get_fermi_level_and_concentrations()`` for
         details.
         """
-        conc_df = self.get_equilibrium_concentrations(
-            chempots=chempots,
-            limit=limit,
-            el_refs=el_refs,
-            temperature=temperature,
-            fermi_level=fermi_level,
-            per_charge=per_charge,
-            per_site=per_site,
+        if conc_data is None:
+            chempots, el_refs = self._get_chempots(chempots, el_refs)
+            chempots, limit = self._sanitise_chempots_for_concentrations(chempots, el_refs, limit)
+            conc_data = self._vectorised_conc_fn(chempots, limit, el_refs, bool(site_competition))
+
+        concs = conc_data.conc_fn(fermi_level, temperature)
+        totals = np.array([total_concentrations[name] for name in conc_data.defect_names])
+        concs = conc_data.rescale_to_totals(concs, totals)
+
+        conc_df = self._format_concentrations_df(
+            conc_data,
+            concs,
+            fermi_level,
+            per_charge,
+            per_site,
             skip_formatting=True,
             site_competition=site_competition,
             lean=lean,
         )
-        defects = conc_df["Defect"] if lean else conc_df.index.get_level_values("Defect")
-        unconstrained_total_concentrations = conc_df.groupby("Defect")["Concentration (cm^-3)"].transform(
-            "sum"
-        )
-        # set total concentration to match annealing concentrations but with same relative concentrations
-        conc_columns = [col for col in conc_df.columns if "Concentration" in col]
-        conc_df["Total Concentration (cm^-3)"] = defects.map(total_concentrations)
-        for conc_col in conc_columns:  # doesn't include Total Concentration
-            conc_df[conc_col] *= (
-                conc_df["Total Concentration (cm^-3)"] / unconstrained_total_concentrations
-            )
-
-        if not per_charge:
-            conc_df = _group_defect_charge_state_concentrations(conc_df)
-            # drop "Total Concentration" as it's a duplicate of "Concentration" ``per_charge=False``:
-            conc_df = conc_df.drop(columns=["Total Concentration (cm^-3)"])
+        if per_charge:  # for ``per_charge=False`` this would duplicate the "Concentration" column:
+            conc_df["Total Concentration (cm^-3)"] = totals[conc_data.entry_to_defect]
 
         conc_df = _add_effective_dopant_concentration(conc_df, effective_dopant_concentration)
 
@@ -4186,11 +4769,8 @@ class DefectThermodynamics(MSONable):
                 )
 
             if per_charge:  # format charge states
-                conc_df.index = conc_df.index.set_levels(
-                    conc_df.index.levels[1].map(
-                        lambda q: f"{'+' if q > 0 else ''}{int(q) if np.isclose(q, int(q)) else q}"
-                    ),
-                    level=1,
+                conc_df.index = conc_df.index.set_levels(  # ``int(q)``: level may be upcast to float
+                    conc_df.index.levels[1].map(lambda q: _signed_charge(int(q))), level=1
                 )
 
         return conc_df
@@ -4205,10 +4785,10 @@ class DefectThermodynamics(MSONable):
         where TL is any transition level involving ``defect_entry``.
 
         Args:
-            defect_entry (str or DefectEntry):
+            defect_entry (str or |DefectEntry|):
                 Either a string of the defect entry name (in
                 ``DefectThermodynamics.defect_entries``), or a
-                ``DefectEntry`` object.
+                |DefectEntry| object.
 
         Returns:
             float:
@@ -4245,6 +4825,7 @@ class DefectThermodynamics(MSONable):
             # no TLs and already checked stable -> only stable charge state
             return np.inf
 
+        assert self.band_gap is not None
         stability_windows = np.array([self.band_gap - lowest, highest])
         return min(stability_windows[np.isfinite(stability_windows)])
 
@@ -4262,12 +4843,12 @@ class DefectThermodynamics(MSONable):
         label_positions: bool | dict[str, tuple[float, float]] | list[tuple[float, float]] = True,
         filename: PathLike | None = None,
         style_file: PathLike | None = None,
+        ax: plt.Axes | None = None,
         **kwargs,
     ) -> plt.Figure:
         """
-        Plot a heatmap of the chemical potentials (in
-        ``DefectThermodynamics.chempots``) for a multinary system, showing
-        bordering secondary phases.
+        Plot a heatmap of the chemical potentials (in :attr:`chempots`) for a
+        multinary system, showing bordering secondary phases.
 
         In this plot, the ``dependent_element`` chemical potential is plotted
         as a heatmap over the stability region of the host composition, as a
@@ -4275,11 +4856,10 @@ class DefectThermodynamics(MSONable):
         axes.
 
         3-D data is required to plot a 2-D heatmap, and so this function can be
-        applied as-is for ternary systems, but for higher-dimensional systems
-        a set of chemical potential constraints must be provided (as
+        applied as-is for ternary systems, but for higher-dimensional systems a
+        set of chemical potential constraints must be provided (as
         ``fixed_elements``) to project the chemical stability region to 3-D;
-        see the competing phases tutorial:
-        https://doped.readthedocs.io/en/latest/chemical_potentials_tutorial.html#analysing-and-visualising-the-chemical-potential-limits
+        see the competing phases tutorial section |chempot limits tutorial|.
 
         Note that due to an issue with ``matplotlib`` ``Stroke`` path effects,
         sometimes there can be odd holes in the whitespace around the chemical
@@ -4362,10 +4942,18 @@ class DefectThermodynamics(MSONable):
                 Path to a mplstyle file to use for the plot. If ``None``
                 (default), uses the default ``doped`` style (from
                 ``doped/utils/doped.mplstyle``).
+            ax (plt.Axes):
+                ``matplotlib`` ``Axes`` to plot onto (e.g. for multi-panel
+                figures), rather than creating a new figure, in which case the
+                parent ``Figure`` of the ``Axes`` is returned (and saved, if
+                ``filename`` is set). Creating the figure within the
+                ``doped_plot_style()`` context manager (from
+                ``doped.utils.plotting``) applies the ``doped`` plot style to
+                the whole figure. Default: None.
             **kwargs:
-                Additional keyword arguments to pass to
-                ``ChemicalPotentialDiagram.get_grid()``, such as ``n_points``
-                (default = 1000) and ``cartesian`` (default = ``False``).
+                Additional keyword arguments to pass to |get_grid|, such as
+                ``n_points`` (default = 1000) and ``cartesian`` (default =
+                ``True`` for heatmap plotting, to ensure smooth interpolation).
 
         Returns:
             plt.Figure: The ``matplotlib`` ``Figure`` object.
@@ -4388,12 +4976,13 @@ class DefectThermodynamics(MSONable):
             label_positions=label_positions,
             filename=filename,
             style_file=style_file,
+            ax=ax,
             **kwargs,
         )
 
     def __repr__(self):
         """
-        Returns a string representation of the ``DefectThermodynamics`` object.
+        Returns a string representation of the |DefectThermodynamics| object.
         """
         formula = _get_bulk_supercell(
             next(iter(self.defect_entries.values()))
@@ -4409,18 +4998,15 @@ class DefectThermodynamics(MSONable):
         """
         Redirects an unknown attribute/method call to the ``defect_entries``
         dictionary attribute, if the attribute doesn't exist in
-        ``DefectThermodynamics``.
+        |DefectThermodynamics|.
         """
-        try:
-            super().__getattribute__(attr)
-        except AttributeError as exc:
-            if attr == "_defect_entries":
-                raise exc
-            return getattr(self._defect_entries, attr)
+        if attr == "_defect_entries":  # not yet set (e.g. partially-initialised object), avoid recursion:
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{attr}'")
+        return getattr(self._defect_entries, attr)
 
     def __getitem__(self, key):
         """
-        Makes ``DefectThermodynamics`` object subscriptable, so that it can be
+        Makes |DefectThermodynamics| object subscriptable, so that it can be
         indexed like a dictionary, using the ``defect_entries`` dictionary
         attribute.
         """
@@ -4462,11 +5048,6 @@ class DefectThermodynamics(MSONable):
         Returns an iterator over the ``defect_entries`` dictionary.
         """
         return iter(self.defect_entries)
-
-
-DefectThermodynamics.get_quenched_fermi_level_and_concentrations = (
-    DefectThermodynamics.get_fermi_level_and_concentrations
-)  # for backwards compatibility, to be removed in next major release
 
 
 def _check_chempots_and_limit_settings(chempots: dict | None = None, limit: str | None = None):
@@ -4543,6 +5124,15 @@ def _add_effective_dopant_concentration(
     return pd.concat([conc_df, eff_dopant_df], ignore_index=lean)
 
 
+def _add_scalar_columns(df: pd.DataFrame, columns: dict[str, float]) -> pd.DataFrame:
+    """
+    Return ``df`` with the scalar-valued ``columns`` appended (broadcast over
+    all rows), added in a single ``pd.concat`` for efficiency (~4x faster than
+    repeated insertion / ``DataFrame.assign``).
+    """
+    return pd.concat([df, pd.DataFrame(columns, index=df.index)], axis=1)
+
+
 def _group_defect_charge_state_concentrations(
     conc_df: pd.DataFrame,
 ):
@@ -4592,153 +5182,168 @@ def _format_per_site_concentration(raw_concentration: float):
     return f"{raw_concentration * 100:.3e} %"
 
 
-def get_fermi_dos(dos_vr: PathLike | Vasprun):
+def _format_limiting_doping_result(
+    rows: list["pd.Series"],
+    limit_dict: dict,
+    value_col_name: str,
+) -> pd.DataFrame:
     """
-    Create a ``FermiDos`` object from the provided ``dos_vr``, which can be
-    either a path to a ``vasprun.xml(.gz)`` file, or a ``pymatgen`` ``Vasprun``
-    object (parsed with ``parse_dos = True``).
+    Format the (p-type, n-type) limiting rows for the ``DataFrame`` returned by
+    ``get_dopability_limits`` / ``get_doping_windows``.
+    """
+    return pd.DataFrame(
+        [
+            [
+                _get_rich_poor_limit_name_from_dict(row["limit"], limit_dict, bracket=True),
+                row["name"],
+                round(row["intercept"], 3),
+            ]
+            for row in rows
+        ],
+        columns=["Limit", "Compensating Defect", value_col_name],
+        index=["p-type", "n-type"],
+    )
+
+
+def _get_limiting_intercept_row(
+    intercepts: list[tuple], inner_agg: str, outer_agg: str, fallback: float = np.inf, rounding_dp: int = 4
+) -> pd.Series:
+    """
+    Select the limiting row from a list of ``(limit, name, intercept)`` tuples,
+    for use in ``get_dopability_limits``/``get_doping_windows``.
+
+    For each chemical potential point, we first pick the intercept that
+    constrains that point most (``inner_agg``, e.g. ``"max"`` for donor
+    dopability intercepts), then across points we pick the one giving the most
+    favourable such constraint (``outer_agg``, e.g. ``"idxmin"``). Intercepts
+    are rounded to ``rounding_dp`` d.p. for group/tie-break comparisons, so
+    float precision (e.g. 6-decimal rounding of grid-point coordinates) doesn't
+    cause interior points to be picked over vertex limits when they give
+    effectively the same intercept (``idxmax``/``idxmin`` return the first
+    index on ties, and vertex rows are always listed first).
+    """
+    intercept_df = pd.DataFrame(
+        intercepts or [("N/A", "N/A", fallback)], columns=["limit", "name", "intercept"]
+    )
+    intercept_df["_r"] = intercept_df["intercept"].round(rounding_dp)
+    mask = intercept_df.groupby("limit")["_r"].transform(cast("Any", inner_agg)) == intercept_df["_r"]
+    return intercept_df.iloc[getattr(intercept_df[mask]["_r"], outer_agg)()]
+
+
+def _get_doping_scan_points(
+    chempots: dict,
+    n_points: int = 100,
+) -> list[tuple[str, dict | None]]:
+    r"""
+    Build a list of chemical potential points to scan for doping analyses
+    (``get_dopability_limits``/``get_doping_windows``).
+
+    All vertex chemical potential limits are always included (with
+    ``chempot_dict=None``, meaning the caller should pass the full ``chempots``
+    dict and select the limit by label). Additional `interior` chemical
+    potential grid points (i.e. convex combinations of the vertices) are
+    included if ``n_points > 0`` and there are at least two vertex limits.
+    Interior grid points are returned as single-limit chempots dicts in
+    ``{element: formal_chempot, ...}`` (i.e. wrt the ``el_refs``) form.
 
     Args:
-        dos_vr (Union[PathLike, Vasprun]):
-            Path to a ``vasprun.xml(.gz)`` file, or a ``Vasprun`` object.
+        chempots (dict):
+            Chemical potentials dictionary in the ``doped`` format (i.e.
+            ``{"limits": {limit_name: {element: chempot, ...}, ...}, ...}``).
+        n_points (int):
+            Target number of grid points to generate. If ``<= 0``, only vertex
+            limits are returned. Defaults to 100.
+
+    Returns:
+        list:
+            List of ``(label, chempot_dict)`` tuples, with
+            ``chempot_dict=None`` for vertex points and a
+            ``{element: formal_chempot, ...}`` dict for interior points.
+    """
+    limits = list(chempots["limits"].keys())
+    points: list[tuple[str, dict | None]] = [(lim, None) for lim in limits]  # ``None`` w/vertex limits
+    if n_points <= 0 or len(limits) < 2:
+        return points
+
+    interior_chempot_dicts: list[dict] = []
+    try:  # unformatted labels -> grid columns are plain element symbols;
+        interior_chempot_dicts = (
+            ChemicalPotentialGrid(chempots, format_chempot_labels=False)
+            .get_grid(n_points=n_points, cartesian=False, decimal_places=6, include_vertices=False)
+            .to_dict(orient="records")
+        )
+    except (ValueError, IndexError):
+        # e.g. elemental system (no independent chempot dimension), or degenerate (identical) vertices
+        interior_chempot_dicts = []
+
+    for chempot_dict in interior_chempot_dicts:
+        label = "Interior (" + ", ".join(f"μ_{el}={v:.2f}" for el, v in chempot_dict.items()) + ")"
+        points.append((label, chempot_dict))
+
+    return points
+
+
+def get_fermi_dos(dos: PathLike | FermiDos | Any, calculator: str = "vasp") -> FermiDos:
+    """
+    Create a ``pymatgen`` ``FermiDos`` object from the outputs of a bulk DOS
+    calculation, using the parser for the given ``calculator``.
+
+    Args:
+        dos (PathLike | FermiDos | Any):
+            Path to the outputs of a bulk DOS calculation (a
+            ``vasprun.xml(.gz)`` file with the default ``vasp`` calculator),
+            or an already-parsed calculator-native object (e.g. a |Vasprun|
+            object parsed with ``parse_dos = True``). A ``FermiDos`` object
+            is returned as-is, allowing calculators without a ``doped.io``
+            backend to be used by constructing the ``FermiDos`` directly.
+        calculator (str):
+            Name of the calculator used for the DOS calculation (matching a
+            ``doped.io.<calculator>`` parsing backend). Default: "vasp".
 
     Returns:
         FermiDos: The ``FermiDos`` object.
     """
-    if not isinstance(dos_vr, Vasprun):
-        dos_vr = get_vasprun(dos_vr, parse_dos=True)
+    if isinstance(dos, FermiDos):
+        return dos
 
-    return FermiDos(dos_vr.complete_dos, nelecs=get_nelect_from_vasprun(dos_vr))
-
-
-def get_e_h_concs(
-    fermi_dos: FermiDos, fermi_level: float, temperature: float = 300
-) -> tuple[float, float]:
-    """
-    Get the corresponding electron and hole concentrations (in cm^-3) for a
-    given Fermi level (in eV) and temperature (in K), for a ``FermiDos``
-    object.
-
-    Note that the Fermi level here is NOT referenced to the VBM! So the Fermi
-    level should be the corresponding eigenvalue within the calculation (or in
-    other words, the Fermi level relative to the VBM plus the VBM eigenvalue).
-
-    Args:
-        fermi_dos (FermiDos):
-            ``pymatgen`` ``FermiDos`` for the bulk electronic density of states
-            (DOS), for calculating carrier concentrations.
-
-            Usually this is a static calculation with the `primitive` cell of
-            the bulk material, with relatively dense `k`-point sampling
-            (especially for materials with disperse band edges) to ensure an
-            accurately-converged DOS and thus Fermi level. Using large
-            ``NEDOS`` (>3000) and ``ISMEAR = -5`` (tetrahedron smearing) are
-            recommended for best convergence (wrt `k`-point sampling) in VASP.
-            Consistent functional settings should be used for the bulk DOS and
-            defect supercell calculations. See:
-            https://doped.readthedocs.io/en/latest/Tips.html#density-of-states-dos-calculations
-        fermi_level (float):
-            Value corresponding to the electron chemical potential, **not**
-            referenced to the VBM! (i.e. same eigenvalue reference as the raw
-            calculation)
-        temperature (float):
-            Temperature in Kelvin at which to calculate the equilibrium
-            concentrations. Default is 300 K.
-
-    Returns:
-        tuple[float, float]: The electron and hole concentrations in cm^-3.
-    """
-    with np.errstate(over="ignore"):  # ignore overflow warnings from f0, can remove in
-        # future versions following SK's fix in https://github.com/materialsproject/pymatgen/pull/3879
-        # code for obtaining the electron and hole concentrations here is taken from
-        # FermiDos.get_doping(), and updated by SK to be independent of estimated VBM/CBM positions (using
-        # correct DOS integral) and better handle exponential overflows (by editing `f0` in `pymatgen`)
-        idx_mid_gap = int(fermi_dos.idx_vbm + (fermi_dos.idx_cbm - fermi_dos.idx_vbm) / 2)
-        e_conc: float = np.sum(
-            fermi_dos.tdos[max(idx_mid_gap, fermi_dos.idx_vbm + 1) :]
-            * f0(
-                fermi_dos.energies[max(idx_mid_gap, fermi_dos.idx_vbm + 1) :],
-                fermi_level,  # type: ignore
-                temperature,
-            )
-            * fermi_dos.de[max(idx_mid_gap, fermi_dos.idx_vbm + 1) :],
-            axis=0,
-        ) / (fermi_dos.volume * fermi_dos.A_to_cm**3)
-        h_conc: float = np.sum(
-            fermi_dos.tdos[: min(idx_mid_gap, fermi_dos.idx_cbm - 1) + 1]
-            * f0(
-                -fermi_dos.energies[: min(idx_mid_gap, fermi_dos.idx_cbm - 1) + 1],
-                -fermi_level,  # type: ignore
-                temperature,
-            )
-            * fermi_dos.de[: min(idx_mid_gap, fermi_dos.idx_cbm - 1) + 1],
-            axis=0,
-        ) / (fermi_dos.volume * fermi_dos.A_to_cm**3)
-
-    return e_conc, h_conc
+    return get_backend(calculator).get_fermi_dos(dos)[0]  # (FermiDos, VBM, band gap)
 
 
-def get_doping(fermi_dos: FermiDos, fermi_level: float, temperature: float = 300) -> float:
-    """
-    Get the doping concentration (majority - minority carrier concentration) in
-    cm^-3 for a given Fermi level (in eV) and temperature (in K), for a
-    ``FermiDos`` object.
-
-    Note that the Fermi level here is NOT referenced to the VBM! So the Fermi
-    level should be the corresponding eigenvalue within the calculation (or in
-    other words, the Fermi level relative to the VBM plus the VBM eigenvalue).
-
-    Refactored from ``FermiDos.get_doping()`` to be more accurate/robust
-    (independent of estimated VBM/CBM positions, avoiding overflow warnings).
-
-    Args:
-        fermi_dos (FermiDos):
-            ``pymatgen`` ``FermiDos`` for the bulk electronic density of states
-            (DOS), for calculating carrier concentrations.
-
-            Usually this is a static calculation with the `primitive` cell of
-            the bulk material, with relatively dense `k`-point sampling
-            (especially for materials with disperse band edges) to ensure an
-            accurately-converged DOS and thus Fermi level. Using large
-            ``NEDOS`` (>3000) and ``ISMEAR = -5`` (tetrahedron smearing) are
-            recommended for best convergence (wrt `k`-point sampling) in VASP.
-            Consistent functional settings should be used for the bulk DOS and
-            defect supercell calculations. See:
-            https://doped.readthedocs.io/en/latest/Tips.html#density-of-states-dos-calculations
-        fermi_level (float):
-            Value corresponding to the electron chemical potential, **not**
-            referenced to the VBM! (i.e. same eigenvalue reference as the raw
-            calculation)
-        temperature (float):
-            Temperature in Kelvin at which to calculate the equilibrium
-            concentrations. Default is 300 K.
-
-    Returns:
-        float: The doping concentration in cm^-3
-    """
-    # can replace this function with the ``FermiDos.get_doping()`` method in future versions following SK's
-    # fix in https://github.com/materialsproject/pymatgen/pull/3879, whenever pymatgen>2024.6.10 becomes
-    # a ``doped`` requirement (same for overflow catches in ``get_e_h_concs`` etc.)
-    e_conc, h_conc = get_e_h_concs(fermi_dos, fermi_level, temperature)
-    return h_conc - e_conc
-
-
-def scissor_dos(delta_gap: float, dos: Dos | FermiDos, tol: float = 1e-8, verbose: bool = True):
+def scissor_dos(
+    dos: Dos | FermiDos,
+    delta_VBM: float = 0.0,
+    delta_CBM: float = 0.0,
+    delta_gap: float = 0.0,
+    tol: float = 1e-8,
+    verbose: bool = True,
+):
     """
     Given an input ``Dos``/``FermiDos`` object, rigidly shifts the valence and
-    conduction bands of the DOS object to give a band gap that is now
-    increased/decreased by ``delta_gap`` eV, where this rigid scissor shift is
-    applied symmetrically around the original gap (i.e. the VBM is downshifted
-    by ``delta_gap/2`` and the CBM is upshifted by ``delta_gap/2``).
+    conduction bands of the DOS object by ``delta_VBM`` and ``delta_CBM``
+    respectively (positive = upshift, negative = downshift).
 
     Note this assumes a non-spin-polarised (i.e. non-magnetic) density of
     states!
 
+    .. deprecated:: 4.0
+        The ``delta_gap`` parameter is deprecated and will be removed in
+        v4.1; use ``delta_VBM``/``delta_CBM`` instead.
+
     Args:
-        delta_gap (float):
-            The amount by which to increase/decrease the band gap (in eV).
         dos (Dos/FermiDos):
             The input DOS object to scissor.
+        delta_VBM (float):
+            Rigid shift to apply to the valence band / VBM in eV;
+            positive = upshift. Default: 0.
+        delta_CBM (float):
+            Rigid shift to apply to the conduction band / CBM in eV;
+            positive = upshift. Default: 0.
+        delta_gap (float):
+            (Deprecated, to be removed in v4.1.) The amount by which to
+            increase/decrease the band gap (in eV), applied symmetrically
+            around the original gap. Equivalent to
+            ``delta_VBM=-delta_gap/2`` and ``delta_CBM=+delta_gap/2``.
+            ``delta_VBM`` and ``delta_CBM`` take priority over ``delta_gap``.
         tol (float):
             The tolerance to use for determining the VBM and CBM (used in
             ``Dos.get_gap(tol=tol)``). Default: 1e-8.
@@ -4746,86 +5351,122 @@ def scissor_dos(delta_gap: float, dos: Dos | FermiDos, tol: float = 1e-8, verbos
             Whether to print information about the original and new band gaps.
 
     Returns:
-        FermiDos: The scissored DOS object.
+        Dos/FermiDos: The scissored DOS object (a ``FermiDos`` if the input is
+        a ``FermiDos``, otherwise a ``Dos``).
     """
-    dos = deepcopy(dos)  # don't overwrite object
-    # shift just CBM upwards first, then shift all rigidly down by Eg/2 (simpler code with this approach)
-    cbm_index = np.where(
-        (dos.densities[Spin.up] > tol) & (dos.energies - dos.efermi > dos.get_gap(tol=tol) / 2)
-    )[0][0]
+    if delta_gap:
+        warnings.warn(  # TODO: remove ``delta_gap`` (and this branch) in v4.1.
+            "The ``delta_gap`` parameter is deprecated and will be removed in v4.1. Use "
+            "``delta_VBM`` and ``delta_CBM`` instead (positive = upshift); the symmetric equivalent is "
+            "``delta_VBM=-delta_gap/2``, ``delta_CBM=+delta_gap/2``. ``delta_VBM`` and ``delta_CBM`` take "
+            "priority over ``delta_gap`` here.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
+    delta_VBM = delta_VBM or -delta_gap / 2
+    delta_CBM = delta_CBM or +delta_gap / 2
+    delta_gap = delta_CBM - delta_VBM  # change in band gap (keep this ``delta_gap`` definition/usage)
+
+    dos_gap = dos.get_gap(tol=tol)
+    dos_densities = dos.densities[Spin.up]
+    # internally, shift just the CBM region by delta_gap, then rigidly shift all energies by delta_VBM
+    # so the final VBM is at orig_VBM + delta_VBM and final CBM is at orig_CBM + delta_CBM
+    cbm_index = np.where((dos_densities > tol) & (dos.energies - dos.efermi > dos_gap / 2))[0][0]
     cbm_energy = dos.energies[cbm_index]
     # get closest index with energy near cbm_energy + delta_gap:
     new_cbm_index = np.argmin(np.abs(dos.energies - (cbm_energy + delta_gap)))
     new_cbm_energy = dos.energies[new_cbm_index]
-    vbm_index = np.where(
-        (dos.densities[Spin.up] > tol) & (dos.energies - dos.efermi < dos.get_gap(tol=tol) / 2)
-    )[0][-1]
-    vbm_energy = dos.energies[vbm_index]
+    vbm_energy = dos.energies[
+        np.where((dos_densities > tol) & (dos.energies - dos.efermi < dos_gap / 2))[0][-1]
+    ]
 
-    if not np.isclose(cbm_energy - vbm_energy, dos.get_gap(tol=tol), atol=1e-1) and np.isclose(
-        new_cbm_energy - cbm_energy, delta_gap, atol=1e-2
+    # Sanity checks: (1) ``vbm_energy``/``cbm_energy`` are the last/first grid points with non-zero DOS
+    # below/above the gap, whereas ``get_gap`` returns the gap between the bounding _zero-DOS_ grid points
+    # (one grid point inside the gap on each side), so if the band edges were correctly identified,
+    # ``cbm_energy - vbm_energy`` is exactly 2 grid spacings larger than ``dos_gap``; (2) ``new_cbm_index``
+    # is the grid point nearest to ``cbm_energy + delta_gap``, so ``new_cbm_energy - cbm_energy`` matches
+    # ``delta_gap`` to within half a grid spacing:
+    grid_spacing = np.median(np.diff(dos.energies))
+    if not (
+        np.isclose(cbm_energy - vbm_energy - 2 * grid_spacing, dos_gap, atol=1e-1)
+        and np.isclose(new_cbm_energy - cbm_energy, delta_gap, atol=1e-2 + grid_spacing / 2)
     ):
         warnings.warn(
             "The new band gap does not appear to be equal to the original band gap plus the scissor "
             "shift, suggesting an error in `scissor_dos`, beware!\n"
-            f"Got original gap (from manual indexing): {cbm_energy - vbm_energy}, {dos.get_gap(tol=tol)} "
-            f"from dos.get_gap(tol=tol) and new gap: {dos.get_gap(tol=tol) + delta_gap}"
+            f"Got original gap (from manual indexing): {cbm_energy - vbm_energy}, {dos_gap} "
+            f"from dos.get_gap(tol=tol) and new gap: {dos_gap + delta_gap}"
         )
 
-    # Determine the number of values in energies/densities to remove/add to avoid duplication
-    values_to_remove_or_add = int(new_cbm_index - cbm_index)
-    scissored_dos_dict = dos.as_dict()
-
-    # Shift the CBM and remove/add values:
-    if values_to_remove_or_add < 0:  # remove values
-        scissored_dos_dict["energies"] = np.concatenate(
-            (dos.energies[: cbm_index + values_to_remove_or_add], dos.energies[cbm_index:] + delta_gap)
-        )
-        scissored_dos_dict["densities"][Spin.up] = np.concatenate(
-            (
-                dos.densities[Spin.up][: cbm_index + values_to_remove_or_add],
-                dos.densities[Spin.up][cbm_index:],
-            )
-        )
-        # Assuming non-spin-polarised bulk here:
-        scissored_dos_dict["densities"][Spin.down] = scissored_dos_dict["densities"][Spin.up]
-    elif values_to_remove_or_add > 0:
-        # add more zero DOS values:
-        scissored_dos_dict["energies"] = np.concatenate(
-            (
-                dos.energies[:cbm_index],
-                dos.energies[cbm_index:new_cbm_index],
-                dos.energies[cbm_index:] + delta_gap,
-            )
-        )
-        scissored_dos_dict["densities"][Spin.up] = np.concatenate(
-            (
-                dos.densities[Spin.up][:cbm_index],
-                np.zeros(values_to_remove_or_add),
-                dos.densities[Spin.up][cbm_index:],
-            )
-        )
-        scissored_dos_dict["densities"][Spin.down] = scissored_dos_dict["densities"][Spin.up]
-
-    # now shift all energies rigidly, so we've shifted symmetrically around the original gap (eigenvalues)
-    # ensure 'energies' is array (should be if function used correctly, not if band gap change is zero...):
-    scissored_dos_dict["energies"] = np.array(scissored_dos_dict["energies"])
-    scissored_dos_dict["energies"] -= np.float64(delta_gap / 2)
-    scissored_dos_dict["efermi"] -= np.float64(delta_gap / 2)
+    # Shift the CBM region (and above) to ``new_cbm_index``, removing gap grid points if the gap shrinks or
+    # adding zero-DOS ones if it widens (none for rigid shifts / sub-half-grid gap changes):
+    energies = np.concatenate((dos.energies[:new_cbm_index], dos.energies[cbm_index:] + delta_gap))
+    densities = np.concatenate((dos_densities[:new_cbm_index], dos_densities[cbm_index:]))
+    densities[cbm_index:new_cbm_index] = 0  # zero DOS at any grid points added to the gap
 
     if verbose:
-        print(f"Orig gap: {dos.get_gap(tol=tol):.4f}, new gap:{dos.get_gap(tol=tol) + delta_gap:.4f}")
-    scissored_dos_dict["structure"] = dos.structure.as_dict()
+        print(f"Orig gap: {dos_gap:.4f}, new gap: {dos_gap + delta_gap:.4f}")
+
+    # now apply the rigid shift of all energies by delta_VBM, assuming non-spin-polarised bulk (so the
+    # scissored DOS is used for each of the input spin channels):
+    scissored_dos = Dos(
+        dos.efermi + delta_VBM, energies + delta_VBM, dict.fromkeys(dos.densities, densities)
+    )
     if isinstance(dos, FermiDos):
-        return FermiDos.from_dict(scissored_dos_dict)
-    return Dos.from_dict(scissored_dos_dict)
+        return FermiDos(scissored_dos, structure=dos.structure, nelecs=dos.nelecs)
+    return scissored_dos
+
+
+def shallow_dopant_binding_energy(
+    eff_mass: float,
+    dielectric: float | np.ndarray | list,
+):
+    r"""
+    Estimate the binding energy of a shallow dopant /defect in a semiconductor,
+    using effective mass theory.
+
+    Discussion in the |Shallow Defects| tips section.
+
+    For delocalised, shallow states (a.k.a. perturbed host states), the
+    hydrogenic effective mass model typically gives quite a good estimate of
+    the binding energy, at least for dispersive 3D semiconductors.
+
+    Note that this formula can also be used to estimate the binding energy of a
+    delocalised (Wannier-Mott) exciton, in which case the reduced effective
+    mass of the electron-hole pair should be used, as:
+
+    .. math::
+
+        μ_reduced = (m_e * m_h) / (m_e + m_h)
+
+    Args:
+        eff_mass (float):
+            Effective mass of the dopant.
+        dielectric (float or int or 3x1 matrix or 3x3 matrix):
+            Total dielectric constant (ionic + static contributions) of the
+            semiconductor host. For an anisotropic dielectric tensor, the
+            spherical average :math:`\bar{\epsilon}` (with
+            :math:`1/\bar{\epsilon} = \langle 1/(\hat{g}^T \epsilon \hat{g}) \rangle`)
+            is used, which gives the exact variational energy for a hydrogenic
+            (1s) envelope with isotropic effective mass.
+
+    Returns:
+        float: Binding energy of the shallow dopant, in eV.
+    """
+    import scipy.constants as sc
+
+    rydberg_in_eV = sc.physical_constants["Rydberg constant times hc in eV"][0]
+
+    eff_dielectric = get_spherically_averaged_dielectric(dielectric)
+    return rydberg_in_eV * (eff_mass / eff_dielectric**2)  # in eV
 
 
 class FermiSolver(MSONable):
     def __init__(
         self,
         defect_thermodynamics: DefectThermodynamics,
-        bulk_dos: Union[FermiDos, Vasprun, "PathLike"] | None = None,
+        bulk_dos: FermiDos | Vasprun | PathLike | None = None,
         chempots: dict | None = None,
         el_refs: dict | None = None,
         backend: str = "doped",
@@ -4833,7 +5474,7 @@ class FermiSolver(MSONable):
     ):
         r"""
         Class to calculate the Fermi level, defect and carrier concentrations
-        under various conditions, using the input ``DefectThermodynamics``
+        under various conditions, using the input |DefectThermodynamics|
         object.
 
         This class implements a number of convenience methods for thermodynamic
@@ -4848,7 +5489,7 @@ class FermiSolver(MSONable):
 
         This constructor initializes a ``FermiSolver`` object, setting up the
         necessary attributes, which includes loading the bulk density of states
-        (DOS) data from either the input ``DefectThermodynamics`` or
+        (DOS) data from either the input |DefectThermodynamics| or
         ``bulk_dos``.
 
         If using the ``py-sc-fermi`` backend (currently required for the
@@ -4857,16 +5498,16 @@ class FermiSolver(MSONable):
         Squires et al., JOSS 2023; https://doi.org/10.21105/joss.04962.
 
         Args:
-            defect_thermodynamics (DefectThermodynamics):
-                A ``DefectThermodynamics`` object, providing access to defect
+            defect_thermodynamics (|DefectThermodynamics|):
+                A |DefectThermodynamics| object, providing access to defect
                 formation energies and other related thermodynamic properties.
-            bulk_dos (FermiDos or Vasprun or PathLike):
-                Either a path to the ``vasprun.xml(.gz)`` output of a bulk DOS
-                calculation in VASP, a ``pymatgen`` ``Vasprun`` object or a
-                ``pymatgen`` ``FermiDos`` for the bulk electronic DOS, for
-                calculating carrier concentrations.
-                If not provided, uses ``DefectThermodynamics.bulk_dos`` if
-                present.
+            bulk_dos (FermiDos or |Vasprun| or PathLike):
+                ``pymatgen`` ``FermiDos`` for the bulk electronic density of
+                states (DOS), for calculating carrier concentrations.
+                Alternatively, can be a ``pymatgen`` |Vasprun| object or path
+                to the ``vasprun.xml(.gz)`` output of a bulk DOS calculation in
+                ``VASP``. If not provided, uses
+                ``DefectThermodynamics.bulk_dos`` if present.
 
                 Usually this is a static calculation with the `primitive` cell
                 of the bulk material, with relatively dense `k`-point sampling
@@ -4875,12 +5516,9 @@ class FermiSolver(MSONable):
                 ``NEDOS`` (>3000) and ``ISMEAR = -5`` (tetrahedron smearing)
                 are recommended for best convergence (wrt `k`-point sampling)
                 in VASP. Consistent functional settings should be used for the
-                bulk DOS and defect supercell calculations. See:
-                https://doped.readthedocs.io/en/latest/Tips.html#density-of-states-dos-calculations
-
-                Note that the ``DefectThermodynamics.bulk_dos`` will be set to
-                match this input, if provided.
-            chempots (Optional[dict]):
+                bulk DOS and defect supercell calculations. See the
+                |DOS Calculations| section.
+            chempots (dict | None):
                 Dictionary of chemical potentials to use for calculating the
                 defect formation energies (and thus concentrations and Fermi
                 level), under different chemical environments.
@@ -4912,14 +5550,14 @@ class FermiSolver(MSONable):
 
                 If provided here, then ``defect_thermodynamics.chempots`` is
                 set to this input.
-            el_refs (Optional[dict]):
+            el_refs (dict | None):
                 Dictionary of elemental reference energies for the chemical
                 potentials in the format:
                 ``{element symbol: reference energy}`` (to determine the formal
                 chemical potentials, when ``chempots`` has been manually
                 specified as ``{element symbol: chemical potential}``).
                 Unnecessary if ``chempots`` is provided/present in
-                ``DefectThermodynamics`` in the format generated by ``doped``
+                |DefectThermodynamics| in the format generated by ``doped``
                 (see tutorials), or if ``DefectThermodynamics.el_refs`` has
                 been set.
 
@@ -4931,7 +5569,7 @@ class FermiSolver(MSONable):
                 ``FermiSolver.defect_thermodynamics.el_refs = ...`` or
                 ``DefectThermodynamics.el_refs = ...`` (with the same input
                 options). Default is ``None``.
-            backend (Optional[str]):
+            backend (str | None):
                 The code backend to use for the thermodynamic calculations,
                 which can be either ``"doped"`` or ``"py-sc-fermi"``.
                 ``"py-sc-fermi"`` allows the use of ``fixed_defects`` and
@@ -4946,29 +5584,24 @@ class FermiSolver(MSONable):
                 when the reason for this difference is known/acceptable.
                 Default is ``False``.
 
-        Key attributes:
-            defect_thermodynamics (DefectThermodynamics):
-                The ``DefectThermodynamics`` object used for the thermodynamic
+        Key Attributes:
+            defect_thermodynamics (|DefectThermodynamics|):
+                The |DefectThermodynamics| object used for the thermodynamic
                 calculations.
             backend (str):
                 The code backend used for the thermodynamic calculations
                 (``"doped"`` or ``"py-sc-fermi"``).
-            volume (float):
-                Volume of the unit cell in the bulk DOS calculation (stored in
-                ``self.defect_thermodynamics.bulk_dos``).
             skip_dos_check (bool):
                 Whether to skip the warning about the DOS VBM differing from
                 the defect entries VBM by >0.05 eV. Should only be used when
                 the reason for this difference is known/acceptable.
-            multiplicity_scaling (int):
-                Scaling factor to account for the difference in volume between
-                the defect supercells and the bulk DOS calculation cell, when
-                using the ``py-sc-fermi`` backend.
-            py_sc_fermi_dos (DOS):
-                A ``py-sc-fermi`` ``DOS`` object, generated from the input
-                ``FermiDos`` object, for use with the ``py-sc-fermi`` backend.
+
+        See also the :attr:`volume` and :attr:`py_sc_fermi_dos` properties.
         """
-        self.defect_thermodynamics = defect_thermodynamics
+        # shallow copy so attribute writes here (e.g. ``_bulk_dos``, ``_chempots``) don't mutate
+        # the user's original ``DefectThermodynamics`` object; shared attributes
+        # (``defect_entries``, ``chempots``, etc.) are still the same refs in both:
+        self.defect_thermodynamics = copy(defect_thermodynamics)
         self.skip_dos_check = skip_dos_check
         if bulk_dos is not None:
             self.defect_thermodynamics._bulk_dos = self.defect_thermodynamics._parse_fermi_dos(
@@ -4980,8 +5613,6 @@ class FermiSolver(MSONable):
                 "`DefectThermodynamics.bulk_dos`, which is required for calculating carrier "
                 "concentrations and solving for Fermi level position."
             )
-        self.volume: float = self.defect_thermodynamics.bulk_dos.volume
-
         if "fermi" in backend.lower():
             if bool(importlib.util.find_spec("py_sc_fermi")):
                 self.backend = "py-sc-fermi"
@@ -4994,15 +5625,16 @@ class FermiSolver(MSONable):
         else:
             raise ValueError(f"Unrecognised `backend`: {backend}")
 
-        self.multiplicity_scaling = 1
-        self.py_sc_fermi_dos = None
+        self._py_sc_fermi_dos: DOS | None = None  # derived lazily from ``bulk_dos``; see property
+        self._py_sc_fermi_dos_source: FermiDos | None = None  # the ``bulk_dos`` it was derived from
         self._DefectSystem = self._DefectSpecies = self._DefectChargeState = self._DOS = None
 
         if self.backend == "py-sc-fermi":
             self._activate_py_sc_fermi_backend()
 
         # Parse chemical potentials, either using input values (after formatting them in the doped format)
-        # or using the class attributes if set:
+        # or using the class attributes if set; written onto our shallow copy, leaving the user's
+        # original ``DefectThermodynamics`` chempots/el_refs untouched:
         self.defect_thermodynamics._chempots, self.defect_thermodynamics._el_refs = _parse_chempots(
             chempots or self.defect_thermodynamics.chempots, el_refs or self.defect_thermodynamics.el_refs
         )
@@ -5013,17 +5645,55 @@ class FermiSolver(MSONable):
                 "DefectThermodynamics object."
             )
 
+    @property
+    def volume(self) -> float:
+        """
+        Volume (in Å^3) of the unit cell in the bulk DOS calculation (from
+        ``self.defect_thermodynamics.bulk_dos``).
+        """
+        return self.defect_thermodynamics.bulk_dos.volume
+
+    @property
+    def py_sc_fermi_dos(self) -> "DOS | None":
+        """
+        ``py-sc-fermi`` ``DOS`` object derived from
+        ``self.defect_thermodynamics.bulk_dos``, for use with the ``py-sc-
+        fermi`` backend (``None`` if not activated).
+
+        Re-derived automatically if ``self.defect_thermodynamics.bulk_dos`` is
+        reassigned.
+        """
+        fdos = self.defect_thermodynamics.bulk_dos
+        if self._DOS is None or not isinstance(fdos, FermiDos):  # py-sc-fermi backend not activated
+            return self._py_sc_fermi_dos
+        if self._py_sc_fermi_dos is None or self._py_sc_fermi_dos_source is not fdos:
+            self.py_sc_fermi_dos = self._derive_py_sc_fermi_dos(fdos)  # (re-)derive from current DOS
+        return self._py_sc_fermi_dos
+
+    @py_sc_fermi_dos.setter
+    def py_sc_fermi_dos(self, dos: "DOS | None"):
+        self._py_sc_fermi_dos = dos
+        self._py_sc_fermi_dos_source = self.defect_thermodynamics.bulk_dos
+
+    def _derive_py_sc_fermi_dos(self, fdos: FermiDos) -> "DOS":
+        # the energy array passed to ``py-sc-fermi`` ``DOS`` is ``fdos.energies - thermo.vbm``, so in that
+        # shifted frame the CBM sits at ``dos_cbm - thermo.vbm``, not at ``thermo.band_gap`` (those differ
+        # whenever the DOS and bulk supercell calculations yield slightly different VBM eigenvalues)...
+        dos_cbm = fdos.get_cbm_vbm(tol=1e-4, abs_tol=True)[0]  # ...which is common in practice
+        return _get_py_sc_fermi_dos_from_fermi_dos(
+            fdos, vbm=self.defect_thermodynamics.vbm, bandgap=dos_cbm - self.defect_thermodynamics.vbm
+        )
+
     def _activate_py_sc_fermi_backend(self, error_message: str | None = None):
         orig_showwarning = warnings.showwarning
         try:
             from py_sc_fermi.defect_charge_state import DefectChargeState
             from py_sc_fermi.defect_species import DefectSpecies
-            from py_sc_fermi.defect_system import DefectSystem  # warning suppression with this import
+            from py_sc_fermi.defect_system import DefectSystem
             from py_sc_fermi.dos import DOS
         except ImportError as exc:  # py-sc-fermi activation attempted but not installed
             finishing_message = (
-                ", but py-sc-fermi is not installed, so only the doped FermiSolver "
-                "backend is available!"
+                ", but py-sc-fermi is not installed, so only the doped FermiSolver backend is available!"
             )
             message = (
                 error_message + finishing_message
@@ -5031,7 +5701,7 @@ class FermiSolver(MSONable):
                 else "The py-sc-fermi backend was attempted to be activated" + finishing_message
             )
             raise ImportError(message) from exc
-        finally:  # avoid py-sc-fermi warning suppression; fixed in >2.0.4 (can remove if req ever higher)
+        finally:  # avoid py-sc-fermi warning suppression; fixed in >=2.1.0, can be removed in future
             warnings.showwarning = orig_showwarning
 
         self._DefectSystem = DefectSystem
@@ -5040,13 +5710,9 @@ class FermiSolver(MSONable):
         self._DOS = DOS
 
         if isinstance(self.defect_thermodynamics.bulk_dos, FermiDos):
-            self.py_sc_fermi_dos = _get_py_sc_fermi_dos_from_fermi_dos(
-                self.defect_thermodynamics.bulk_dos,
-                vbm=self.defect_thermodynamics.vbm,
-                bandgap=self.defect_thermodynamics.band_gap,
-            )
+            self.py_sc_fermi_dos = self._derive_py_sc_fermi_dos(self.defect_thermodynamics.bulk_dos)
 
-        ms = (
+        ms = (  # multiplicity scaling
             next(iter(self.defect_thermodynamics.defect_entries.values())).defect.structure.volume
             / self.volume
         )
@@ -5057,24 +5723,6 @@ class FermiSolver(MSONable):
                 f"different unit cell volumes, or that the DOS calculation was not performed in the "
                 f"primitive unit cell. The former can cause quantitative errors of a similar relative "
                 f"magnitude in the predicted defect/carrier concentrations!"
-            )
-        else:
-            ms = round(ms)
-        self.multiplicity_scaling = ms
-
-    def _check_required_backend_and_error(self, required_backend: str):
-        """
-        Check if the attributes needed for the ``required_backend`` backend are
-        set, and throw an error message if not.
-
-        Args:
-            required_backend (str):
-                Backend choice ("doped" or "py-sc-fermi") required.
-        """
-        if required_backend.lower() == "py-sc-fermi" and self._DOS is None:
-            raise RuntimeError(
-                f"This function is currently only supported for the {required_backend} backend, "
-                f"but you are using the {self.backend} backend!"
             )
 
     def _get_fermi_level_and_carriers(
@@ -5111,7 +5759,7 @@ class FermiSolver(MSONable):
             temperature (float):
                 The temperature at which to solve for the Fermi level and
                 carrier concentrations, in Kelvin. Defaults to 300 K.
-            effective_dopant_concentration (Optional[float]):
+            effective_dopant_concentration (float | None):
                 The fixed concentration (in cm^-3) of an arbitrary dopant or
                 impurity in the material. This value is included in the charge
                 neutrality condition to analyse the Fermi level and doping
@@ -5141,15 +5789,17 @@ class FermiSolver(MSONable):
                 - The electron concentration (float) in cm^-3.
                 - The hole concentration (float) in cm^-3.
         """
-        self._check_required_backend_and_error("doped")
-        fermi_level, electrons, holes = self.defect_thermodynamics.get_equilibrium_fermi_level(  # type: ignore
-            chempots=single_chempot_dict,
-            el_refs=el_refs,
-            temperature=temperature,
-            return_concs=True,
-            effective_dopant_concentration=effective_dopant_concentration,
-            site_competition=site_competition,
-        )  # use already-set bulk dos
+        fermi_level, electrons, holes = cast(  # return_concs=True -> (fermi_level, electrons, holes)
+            "tuple[float, float, float]",
+            self.defect_thermodynamics.get_equilibrium_fermi_level(
+                chempots=single_chempot_dict,
+                el_refs=el_refs,
+                temperature=temperature,
+                return_concs=True,
+                effective_dopant_concentration=effective_dopant_concentration,
+                site_competition=site_competition,
+            ),
+        )
         return fermi_level, electrons, holes
 
     def _get_and_check_thermo_chempots(
@@ -5196,6 +5846,94 @@ class FermiSolver(MSONable):
 
         return chempots["limits_wrt_el_refs"][limit or "User Chemical Potentials"], el_refs
 
+    def _py_sc_fermi_concs_to_df(
+        self,
+        conc_dict: dict,
+        defect_system: "DefectSystem",
+    ) -> pd.DataFrame:
+        """
+        Convert a ``py-sc-fermi`` ``defect_system.concentration_dict()`` output
+        into a ``concentrations`` ``DataFrame`` in the standard ``doped``
+        format.
+
+        The ``per_charge`` setting is auto-detected from the structure of
+        ``conc_dict``: ``defect_system.concentration_dict(decomposed=True)``
+        gives dict values (``{charge: concentration}``) per defect ->
+        per-charge output (one row per (defect, charge), with a
+        ``Total Concentration (cm^-3)`` column), while
+        ``decomposed=False`` gives scalar values per defect -> per-defect
+        output (one row per defect with the total concentration in
+        ``Concentration (cm^-3)``).
+        """
+        special_keys = {"Fermi Energy", "n0", "p0", "Dopant"}
+        # auto-detect per_charge from the structure of conc_dict (decomposed=True -> dict values):
+        per_charge = any(isinstance(v, dict) for k, v in conc_dict.items() if k not in special_keys)
+        data = []
+        for defect_name_wout_charge, conc_or_charge_conc_dict in conc_dict.items():
+            if defect_name_wout_charge in special_keys:
+                continue
+            per_defect_data = {
+                "Defect": defect_name_wout_charge,
+                "Charge": None,
+                "Concentration (cm^-3)": conc_or_charge_conc_dict,
+                "Formation Energy (eV)": None,
+                "Charge State Population": None,
+                "Total Concentration (cm^-3)": conc_or_charge_conc_dict,
+            }
+            if per_charge:
+                total = sum(conc_or_charge_conc_dict.values())  # ``{charge: concentration}``
+                for charge, conc in conc_or_charge_conc_dict.items():
+                    row = per_defect_data.copy()
+                    row["Charge"] = charge
+                    row["Concentration (cm^-3)"] = conc
+                    row["Formation Energy (eV)"] = round(
+                        defect_system.defect_species_by_name(defect_name_wout_charge)
+                        .charge_states[charge]
+                        .get_formation_energy(conc_dict["Fermi Energy"]),
+                        3,
+                    )
+                    row["Charge State Population"] = f"{conc / total:.2%}"
+                    row["Total Concentration (cm^-3)"] = total
+                    data.append(row)
+            else:
+                for col in (
+                    "Charge",
+                    "Formation Energy (eV)",
+                    "Charge State Population",
+                    "Total Concentration (cm^-3)",
+                ):
+                    per_defect_data.pop(col)
+                data.append(per_defect_data)
+
+        conc_df = pd.DataFrame(data)
+        return conc_df.set_index(["Defect", "Charge"] if per_charge else "Defect", drop=True)
+
+    @staticmethod
+    def _append_chempots_and_dopant(
+        concentrations: pd.DataFrame,
+        single_chempot_dict: dict[str, float],
+        effective_dopant_concentration: float | None,
+        append_chempots: bool,
+    ) -> pd.DataFrame:
+        """
+        Append ``μ_X (eV)`` columns (one per element, if ``append_chempots``)
+        and a ``Dopant (cm^-3)`` column (if an effective dopant was specified,
+        also removing any ``Dopant`` rows if present) to a concentrations
+        ``DataFrame`` in place, and return it.
+        """
+        if append_chempots:
+            concentrations = _add_scalar_columns(
+                concentrations, {f"μ_{key} (eV)": value for key, value in single_chempot_dict.items()}
+            )
+
+        if effective_dopant_concentration is not None:  # drop Dopant row, included as column instead:
+            concentrations = concentrations[
+                concentrations.index.get_level_values("Defect") != "Dopant"
+            ].copy()
+            concentrations["Dopant (cm^-3)"] = effective_dopant_concentration
+
+        return concentrations
+
     def _equilibrium_solve(
         self,
         single_chempot_dict: dict[str, float],
@@ -5241,7 +5979,7 @@ class FermiSolver(MSONable):
             temperature (float):
                 The temperature at which to solve for defect concentrations,
                 in Kelvin. Defaults to 300 K.
-            effective_dopant_concentration (Optional[float]):
+            effective_dopant_concentration (float | None):
                 The fixed concentration (in cm^-3) of an arbitrary dopant or
                 impurity in the material. This value is included in the charge
                 neutrality condition to analyse the Fermi level and doping
@@ -5258,13 +5996,13 @@ class FermiSolver(MSONable):
             per_site (bool):
                 Whether to also return the concentrations as per-site
                 concentrations in percent (i.e. concentration divided by
-                ``DefectEntry.bulk_site_concentration``). Not supported for the
+                |bulk_site_concentration|). Not supported for the
                 ``py-sc-fermi`` backend. Default is ``False``.
             append_chempots (bool):
                 Whether to append the chemical potentials (and effective dopant
                 concentration, if provided) to the output ``DataFrame``.
                 Default is ``True``.
-            fixed_defects (Optional[dict[str, float]]):
+            fixed_defects (dict[str, float] | None):
                 A dictionary of defect concentrations to fix regardless of
                 chemical potentials / temperature / Fermi level, in the format:
                 ``{defect_name: concentration}``, where ``defect_name`` is the
@@ -5328,101 +6066,92 @@ class FermiSolver(MSONable):
                 error_message="The `fixed_defects` option is currently only supported for the py-sc-fermi "
                 "backend"
             )
-        if self.backend == "py-sc-fermi" and per_site:
+        use_py_sc_fermi = self.backend == "py-sc-fermi" or py_sc_fermi_required
+        if use_py_sc_fermi and per_site:
             raise ValueError("The `per_site` option is not supported for the py-sc-fermi backend.")
 
-        if self.backend == "doped" and not py_sc_fermi_required:
+        # kwargs shared by both backend leaf calls (``_get_fermi_level_and_carriers`` and
+        # ``get_equilibrium_concentrations`` w/``doped``, ``_generate_defect_system`` w/``py-sc-fermi``):
+        common_kwargs: dict[str, Any] = {
+            "single_chempot_dict": single_chempot_dict,
+            "el_refs": el_refs,
+            "temperature": temperature,
+            "effective_dopant_concentration": effective_dopant_concentration,
+        }
+
+        if not use_py_sc_fermi:
             fermi_level, electrons, holes = self._get_fermi_level_and_carriers(
-                single_chempot_dict=single_chempot_dict,
-                el_refs=el_refs,
-                temperature=temperature,
-                effective_dopant_concentration=effective_dopant_concentration,
-                site_competition=bool(site_competition),
+                **common_kwargs, site_competition=bool(site_competition)
             )
+            common_kwargs["chempots"] = common_kwargs.pop("single_chempot_dict")
+            common_kwargs.pop("effective_dopant_concentration")
             concentrations = self.defect_thermodynamics.get_equilibrium_concentrations(
-                chempots=single_chempot_dict,
-                el_refs=el_refs,
                 fermi_level=fermi_level,
-                temperature=temperature,
                 per_charge=per_charge,
                 per_site=per_site,
                 skip_formatting=True,  # keep concentration values as floats
                 site_competition=site_competition,
+                **common_kwargs,
             )
-            # order in both cases is Defect, Concentration, Temperature, Fermi Level, e, h, Chempots
-            new_columns = {
+
+        else:  # py-sc-fermi backend:
+            defect_system = self._generate_defect_system(**common_kwargs, fixed_defects=fixed_defects)
+            conc_dict = defect_system.concentration_dict(decomposed=per_charge)
+            fermi_level, electrons, holes = conc_dict["Fermi Energy"], conc_dict["n0"], conc_dict["p0"]
+            concentrations = self._py_sc_fermi_concs_to_df(conc_dict, defect_system)
+            if per_charge:
+                concentrations.pop("Total Concentration (cm^-3)")
+
+        # order in both cases is Defect, Concentration, Temperature, Fermi Level, e, h, Chempots:
+        concentrations = _add_scalar_columns(
+            concentrations,
+            {
                 "Temperature (K)": temperature,
                 "Fermi Level (eV wrt VBM)": fermi_level,
                 "Electrons (cm^-3)": electrons,
                 "Holes (cm^-3)": holes,
-            }
+            },
+        )
 
-            for column, value in new_columns.items():
-                concentrations[column] = value
-            excluded_columns = ["Defect", "Charge", "Charge State Population"]
-            for column in concentrations.columns.difference(excluded_columns):
-                concentrations[column] = concentrations[column].astype(float)
+        excluded_columns = ["Defect", "Charge", "Charge State Population"]
+        for column in concentrations.columns.difference(excluded_columns):
+            concentrations[column] = concentrations[column].astype(float)  # format as floats
 
-        else:  # py-sc-fermi backend:
-            defect_system = self._generate_defect_system(
-                single_chempot_dict=single_chempot_dict,
-                el_refs=el_refs,
-                temperature=temperature,
-                effective_dopant_concentration=effective_dopant_concentration,
-                fixed_defects=fixed_defects,
-            )
+        return self._append_chempots_and_dopant(
+            concentrations, single_chempot_dict, effective_dopant_concentration, append_chempots
+        )
 
-            with np.errstate(all="ignore"):
-                conc_dict = defect_system.concentration_dict(decomposed=per_charge)
+    @staticmethod
+    def _add_annealing_columns(
+        concentrations: pd.DataFrame,
+        annealing_fermi_level: float,
+        annealing_e_conc: float,
+        annealing_h_conc: float,
+        annealing_conc_df: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """
+        Inject the ``return_annealing_values`` columns (Fermi level / electron.
 
-            data = []
-            for k, v in conc_dict.items():
-                if k not in ["Fermi Energy", "n0", "p0", "Dopant"]:
-                    per_defect_data = {
-                        "Defect": k,
-                        "Charge": None,
-                        "Concentration (cm^-3)": v,
-                        "Formation Energy (eV)": None,
-                        "Charge State Population": None,
-                        "Temperature (K)": defect_system.temperature,
-                        "Fermi Level (eV wrt VBM)": conc_dict["Fermi Energy"],
-                        "Electrons (cm^-3)": conc_dict["n0"],
-                        "Holes (cm^-3)": conc_dict["p0"],
-                    }
+        / hole concentrations and per-defect/charge ``Concentration @
+        T_Anneal``, plus ``Total Concentration @ T_Anneal`` when the index is
+        per-charge) into ``concentrations`` in-place, sourcing the per-row
+        concentrations from ``annealing_conc_df`` (which must be indexed
+        compatibly with ``concentrations``).
 
-                    if per_charge:
-                        total_concentration = sum(v.values())
-                        for charge, charge_state_concentration in v.items():
-                            per_charge_state_data = per_defect_data.copy()
-                            per_charge_state_data["Charge"] = charge
-                            per_charge_state_data["Formation Energy (eV)"] = round(
-                                defect_system.defect_species_by_name(k)
-                                .charge_states[charge]
-                                .get_formation_energy(conc_dict["Fermi Energy"]),
-                                3,
-                            )
-                            per_charge_state_data["Charge State Population"] = (
-                                f"{charge_state_concentration / total_concentration:.2%}"
-                            )
-                            per_charge_state_data["Concentration (cm^-3)"] = charge_state_concentration
-                            data.append(per_charge_state_data)
-
-                    else:
-                        for col in ["Charge", "Formation Energy (eV)", "Charge State Population"]:
-                            del per_defect_data[col]  # remove placeholder columns
-                        data.append(per_defect_data)
-
-            concentrations = pd.DataFrame(data)
-            concentrations = concentrations.set_index(
-                "Defect" if not per_charge else ["Defect", "Charge"], drop=True
-            )
-
-        if append_chempots:
-            for key, value in single_chempot_dict.items():
-                concentrations[f"μ_{key} (eV)"] = value
-        if effective_dopant_concentration is not None:
-            concentrations["Dopant (cm^-3)"] = effective_dopant_concentration
-
+        ``per_charge`` setting is auto-detected from ``concentrations.index``
+        (a ``MultiIndex`` with a ``Charge`` level means per-charge).
+        """
+        per_charge = (
+            isinstance(concentrations.index, pd.MultiIndex) and "Charge" in concentrations.index.names
+        )
+        concentrations["Fermi Level @ T_Anneal"] = annealing_fermi_level
+        concentrations["Electrons @ T_Anneal"] = annealing_e_conc
+        concentrations["Holes @ T_Anneal"] = annealing_h_conc
+        concentrations["Concentration @ T_Anneal (cm^-3)"] = annealing_conc_df["Concentration (cm^-3)"]
+        if per_charge:
+            concentrations["Total Concentration @ T_Anneal (cm^-3)"] = annealing_conc_df[
+                "Total Concentration (cm^-3)"
+            ]
         return concentrations
 
     def _pseudo_equilibrium_solve(
@@ -5432,6 +6161,8 @@ class FermiSolver(MSONable):
         annealing_temperature: float = 1000,
         quenched_temperature: float = 300,
         effective_dopant_concentration: float | None = None,
+        delta_VBM: float | Callable = 0.0,
+        delta_CBM: float | Callable = 0.0,
         delta_gap: float | Callable = 0.0,
         per_charge: bool = True,
         per_site: bool = False,
@@ -5471,13 +6202,12 @@ class FermiSolver(MSONable):
         https://doi.org/10.1038/s41578-025-00879-y (brief),
         https://doi.org/10.1016/j.cpc.2019.06.017 (detailed) and ``doped``
         tutorials. In certain cases (such as Li-ion battery materials or
-        extremely slow charge capture/emission), these approximations may
-        have to be adjusted such that some defects / charge states are
-        considered fixed and some are allowed to re-equilibrate (e.g.
-        highly mobile Li vacancies/interstitials). Modelling these specific
-        cases can be achieved using the ``free_defects`` and/or
-        ``fix_charge_states`` options, as demonstrated in:
-        https://doped.readthedocs.io/en/latest/fermisolver_tutorial.html.
+        extremely slow charge capture/emission), these approximations may have
+        to be adjusted such that some defects / charge states are considered
+        fixed and some are allowed to re-equilibrate (e.g. highly mobile Li
+        vacancies/interstitials). Modelling these specific cases can be
+        achieved using the ``free_defects`` and/or ``fix_charge_states``
+        options, as demonstrated in the |FermiSolver tutorial|.
 
         This function works by calculating the self-consistent Fermi level and
         total concentration of each defect at the annealing temperature, then
@@ -5536,7 +6266,7 @@ class FermiSolver(MSONable):
                 concentrations, given the fixed total concentrations, which
                 should correspond to operating temperature of the material
                 (typically room temperature). Defaults to 300 K.
-            effective_dopant_concentration (Optional[float]):
+            effective_dopant_concentration (float | None):
                 The fixed concentration (in cm^-3) of an arbitrary dopant or
                 impurity in the material. This value is included in the charge
                 neutrality condition to analyse the Fermi level and doping
@@ -5546,18 +6276,32 @@ class FermiSolver(MSONable):
                 ``q``, the input should be ``q * 'Dopant Concentration'``.
                 Defaults to ``None``, corresponding to no additional extrinsic
                 dopant.
+            delta_VBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the VBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``fermi_dos`` (rigidly shifting the valence band)
+                while defect levels remain fixed. Can be a value or a function
+                of annealing temperature, e.g. ``lambda T: -2e-4*T``. Default
+                is ``0.0`` (no VBM shift).
+            delta_CBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the CBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``fermi_dos`` (rigidly shifting the conduction
+                band) while defect levels remain fixed. Can be a value or a
+                function of annealing temperature, e.g. ``lambda T: -2e-4*T``.
+                Default is ``0.0`` (no CBM shift).
             delta_gap (float | Callable):
-                Change in band gap (in eV) of the host material at the
-                annealing temperature (e.g. due to thermal renormalisation),
-                relative to the original band gap of ``FermiSolver.bulk_dos``
-                (assumed to correspond to the quenched temperature). If set,
-                applies a scissor correction to ``bulk_dos`` which
-                re-normalises the band gap symmetrically about the VBM and CBM
-                (i.e. assuming equal up/downshifts of the band-edges around
-                their original eigenvalues) while the defect levels remain
-                fixed. Can be a value (in eV), or a function with annealing
-                temperature as input; e.g. ``lambda T: -1e-6*500**2``.
-                Default is 0 (no gap shifting).
+                (Deprecated, to be removed in v4.1; use ``delta_VBM``/
+                ``delta_CBM`` instead.) Change in band gap (in eV) of the
+                host material at the annealing temperature, assuming symmetric
+                renormalisation about the VBM and CBM (i.e. assuming equal
+                up/downshifts of the band-edges around their original
+                eigenvalues -> ``delta_VBM = -delta_gap/2``,
+                ``delta_CBM = +delta_gap/2``. Default is ``0.0`` (no shift).
+                ``delta_VBM`` and ``delta_CBM`` take priority over
+                ``delta_gap``.
             per_charge (bool):
                 Whether to break down the defect concentrations into individual
                 defect charge states (e.g. ``v_Cd_0``, ``v_Cd_-1``, ``v_Cd_-2``
@@ -5565,13 +6309,16 @@ class FermiSolver(MSONable):
             per_site (bool):
                 Whether to also return the concentrations as per-site
                 concentrations in percent (i.e. concentration divided by
-                ``DefectEntry.bulk_site_concentration``). Not supported for the
+                |bulk_site_concentration|). Not supported for the
                 ``py-sc-fermi`` backend. Default is ``False``.
             return_annealing_values (bool):
                 If True, also returns the Fermi level, electron and hole
-                concentrations at the annealing temperatures. Only supported
-                with the ``doped`` backend. (default: ``False``)
-            fixed_defects (Optional[dict[str, float]]):
+                concentrations and defect concentrations at the annealing
+                temperature. The Fermi level is given with respect to
+                ``DefectThermodynamics.vbm`` (i.e. the quenched VBM, same
+                reference as the returned (quenched) Fermi level). Default is
+                ``False``.
+            fixed_defects (dict[str, float] | None):
                 A dictionary of defect concentrations to fix at the quenched
                 temperature, in the format: ``{defect_name: concentration}``,
                 where ``defect_name`` is the name of a defect entry without
@@ -5583,7 +6330,7 @@ class FermiSolver(MSONable):
                 of the chemical potentials, or anneal-quench procedure (e.g. to
                 simulate the effect of a fixed impurity concentration).
                 Defaults to ``None``.
-            free_defects (Optional[list[str]]):
+            free_defects (list[str] | None):
                 A list of defects (without charge states) to be excluded from
                 high-temperature concentration fixing. Useful for highly mobile
                 defects that are not expected to be "frozen-in" upon quenching.
@@ -5625,7 +6372,7 @@ class FermiSolver(MSONable):
                 output ``DataFrame``.
             **kwargs:
                 Additional keyword arguments to pass to ``scissor_dos`` (if
-                ``delta_gap`` is not 0).
+                ``delta_VBM``, ``delta_CBM`` or ``delta_gap`` are not 0).
 
         Returns:
             pd.DataFrame:
@@ -5661,157 +6408,123 @@ class FermiSolver(MSONable):
         """
         # TODO: Allow matching of substring (e.g. "O_i" matching "O_i_C2" and "O_i_Ci") for fixed_defects
         #  and update docstrings ("...where the _total_ concentration of all defect entries whose names
-        #  begin with ``defect_name`` will...") & tests accordingly, see _get_min_max_target_values
-        # TODO: Related: Should allow just specifying an element for ``fixed_defects``, to allow the
-        #  user to specify the known concentration of a dopant (or over/under-stoichiometry of an
-        #  element? (but with unknown relative populations of different possible defects) -- not possible
-        #  with current py-sc-fermi implementation, see code in _get_min_max_target_values()
+        #  begin with ``defect_name`` will...") & tests accordingly, see ``_resolve_target_names``
+        # TODO: Should allow just specifying an (extrinsic) element for fixed_defects, to allow the user
+        #  to specify the known concentration of a dopant / over/under-stoichiometry of a given element
+        #  (but with unknown relative populations of different possible defects) -- realistically the most
+        #  commonly desired option (but would require a bit of refactoring from the current `py-sc-fermi`
+        #  implementation; see ``_resolve_target_names`` / ``_target_rows_mask``). The
+        #  DefectThermodynamics JSONs in the repo for extrinsic-doped Selenium would be a good test case.
         # TODO: In future the ``fixed_defects``, ``free_defects`` and ``fix_charge_states`` options may
-        #  be added to the ``doped`` backend (in theory very simple to add)
+        #  be added to the ``doped`` backend (in theory very simple to add, and `doped` quicker)
+        # TODO: When implementing the general scan method, add a lean/``DataFrame``-free solve mode for
+        #  the scan loops (returning Fermi level / carrier & defect concentration `arrays` per point,
+        #  only formatting to the output ``DataFrame`` `once` at the end), as output ``DataFrame``
+        #  construction/assembly is now ~half the per-solve cost (~0.6 of ~1.2 ms for the CdTe example)
+        #  with the vectorised concentration engine and solvers
         py_sc_fermi_required = fix_charge_states or free_defects or fixed_defects is not None
         if py_sc_fermi_required and self._DOS is None:
             self._activate_py_sc_fermi_backend(
                 error_message="The `fix_charge_states`, `free_defects` and `fixed_defects` options are "
                 "currently only supported for the py-sc-fermi backend"
             )
-        if self.backend == "py-sc-fermi" and per_site:
+        use_py_sc_fermi = self.backend == "py-sc-fermi" or py_sc_fermi_required
+        if use_py_sc_fermi and per_site:
             raise ValueError("The `per_site` option is not supported for the py-sc-fermi backend.")
-        if self.backend == "py-sc-fermi" and return_annealing_values:
-            raise ValueError(
-                "The `return_annealing_values` option is not supported for the py-sc-fermi backend."
-            )
 
-        if self.backend == "doped" and not py_sc_fermi_required:
+        common_kwargs: dict[str, Any] = {  # kwargs shared by both backend leaf calls
+            "single_chempot_dict": single_chempot_dict,
+            "el_refs": el_refs,
+            "annealing_temperature": annealing_temperature,
+            "quenched_temperature": quenched_temperature,
+            "effective_dopant_concentration": effective_dopant_concentration,
+            "delta_VBM": delta_VBM,
+            "delta_CBM": delta_CBM,
+            "delta_gap": delta_gap,
+            **kwargs,
+        }
+
+        if not use_py_sc_fermi:
+            common_kwargs["chempots"] = common_kwargs.pop("single_chempot_dict")
+            results = self.defect_thermodynamics.get_fermi_level_and_concentrations(
+                skip_formatting=True,  # keep concentration values as floats
+                site_competition=site_competition,
+                per_charge=per_charge,
+                per_site=per_site,
+                return_annealing_values=return_annealing_values,  # skip annealing df build if unneeded
+                **common_kwargs,
+            )
+            fermi_level, electrons, holes, concentrations = results[:4]
+            if return_annealing_values:
+                assert len(results) == 8  # guaranteed by return_annealing_values=True; narrows typing
+                annealing_fermi_level, annealing_e_conc, annealing_h_conc, annealing_conc_df = results[4:]
+
+        else:  # py-sc-fermi
             (
-                fermi_level,
-                electrons,
-                holes,
-                concentrations,
+                defect_system,
                 annealing_fermi_level,
                 annealing_e_conc,
                 annealing_h_conc,
-                _annealing_conc_df,
-            ) = self.defect_thermodynamics.get_fermi_level_and_concentrations(  # type: ignore
-                chempots=single_chempot_dict,
-                el_refs=el_refs,
-                annealing_temperature=annealing_temperature,
-                quenched_temperature=quenched_temperature,
-                effective_dopant_concentration=effective_dopant_concentration,
-                skip_formatting=True,  # keep concentration values as floats
-                site_competition=site_competition,
-                delta_gap=delta_gap,
-                per_charge=per_charge,
-                per_site=per_site,
-                return_annealing_values=True,
-                **kwargs,
-            )  # use already-set bulk dos
+                annealing_total_concs,
+                annealing_per_charge_concs,
+            ) = self._generate_annealed_defect_system(
+                fixed_defects=fixed_defects,
+                free_defects=free_defects,
+                fix_charge_states=fix_charge_states,
+                return_annealing_values=True,  # always needed here to build the output ``DataFrame``s
+                **common_kwargs,
+            )
+            conc_dict = defect_system.concentration_dict(decomposed=per_charge)
+            fermi_level, electrons, holes = conc_dict["Fermi Energy"], conc_dict["n0"], conc_dict["p0"]
+            concentrations = self._py_sc_fermi_concs_to_df(conc_dict, defect_system)
 
-            # order in both cases is Defect, Concentration, Temperature, Fermi Level, e, h, Chempots
-            new_columns = {
+            if return_annealing_values:  # build ``annealing_conc_df`` matching ``doped`` structure
+                index = concentrations.index
+                annealing_columns = ["Concentration (cm^-3)", "Total Concentration (cm^-3)"]
+                if per_charge:
+                    annealing_data = [
+                        (annealing_per_charge_concs[d][c], annealing_total_concs[d]) for d, c in index
+                    ]
+                else:
+                    annealing_data = [annealing_total_concs[d] for d in index]
+                    annealing_columns.remove("Total Concentration (cm^-3)")
+
+                annealing_conc_df = pd.DataFrame(
+                    annealing_data,
+                    columns=annealing_columns,
+                    index=index,
+                )
+
+        # order in both cases is Defect, Concentration, Temperature(s), Fermi Level, e, h, Chempots:
+        concentrations = _add_scalar_columns(
+            concentrations,
+            {
                 "Annealing Temperature (K)": annealing_temperature,
                 "Quenched Temperature (K)": quenched_temperature,
                 "Fermi Level (eV wrt VBM)": fermi_level,
                 "Electrons (cm^-3)": electrons,
                 "Holes (cm^-3)": holes,
-            }
-            if return_annealing_values:
-                new_columns.update(
-                    {
-                        "Fermi Level @ T_Anneal": annealing_fermi_level,
-                        "Electrons @ T_Anneal": annealing_e_conc,
-                        "Holes @ T_Anneal": annealing_h_conc,
-                    }
-                )
+            },
+        )
 
-            for column, value in new_columns.items():
-                concentrations[column] = value
-
-            # drop Dopant row, included as column instead
-            concentrations = concentrations.drop("Dopant", errors="ignore")
-
-        else:  # py-sc-fermi
-            defect_system = self._generate_annealed_defect_system(
-                annealing_temperature=annealing_temperature,
-                single_chempot_dict=single_chempot_dict,
-                el_refs=el_refs,
-                quenched_temperature=quenched_temperature,
-                effective_dopant_concentration=effective_dopant_concentration,
-                delta_gap=delta_gap,
-                fixed_defects=fixed_defects,
-                free_defects=free_defects,
-                fix_charge_states=fix_charge_states,
-                **kwargs,
+        if return_annealing_values:
+            concentrations = self._add_annealing_columns(
+                concentrations,
+                annealing_fermi_level,
+                annealing_e_conc,
+                annealing_h_conc,
+                annealing_conc_df,
             )
 
-            with np.errstate(all="ignore"):
-                conc_dict = defect_system.concentration_dict(
-                    decomposed=per_charge,
-                )
-
-            # order is Defect, Concentration, Temperature, Fermi Level, e, h, Chempots
-            data = []
-            for k, v in conc_dict.items():
-                if k not in ["Fermi Energy", "n0", "p0", "Dopant"]:
-                    per_defect_data = {
-                        "Defect": k,
-                        "Charge": None,
-                        "Concentration (cm^-3)": v,
-                        "Formation Energy (eV)": None,
-                        "Charge State Population": None,
-                        "Total Concentration (cm^-3)": v,
-                        "Annealing Temperature (K)": annealing_temperature,
-                        "Quenched Temperature (K)": quenched_temperature,
-                        "Fermi Level (eV wrt VBM)": conc_dict["Fermi Energy"],
-                        "Electrons (cm^-3)": conc_dict["n0"],
-                        "Holes (cm^-3)": conc_dict["p0"],
-                    }
-
-                    if per_charge:
-                        total_concentration = sum(v.values())
-                        for charge, charge_state_concentration in v.items():
-                            per_charge_state_data = per_defect_data.copy()
-                            per_charge_state_data["Charge"] = charge
-                            per_charge_state_data["Concentration (cm^-3)"] = charge_state_concentration
-                            per_charge_state_data["Formation Energy (eV)"] = round(
-                                defect_system.defect_species_by_name(k)
-                                .charge_states[charge]
-                                .get_formation_energy(conc_dict["Fermi Energy"]),
-                                3,
-                            )
-                            per_charge_state_data["Charge State Population"] = (
-                                f"{charge_state_concentration / total_concentration:.2%}"
-                            )
-                            per_charge_state_data["Total Concentration (cm^-3)"] = total_concentration
-                            data.append(per_charge_state_data)
-
-                    else:
-                        for col in [
-                            "Charge",
-                            "Formation Energy (eV)",
-                            "Charge State Population",
-                            "Total Concentration (cm^-3)",
-                        ]:
-                            del per_defect_data[col]  # remove placeholder columns
-                        data.append(per_defect_data)
-
-            concentrations = pd.DataFrame(data)
-            concentrations = concentrations.set_index(
-                "Defect" if not per_charge else ["Defect", "Charge"], drop=True
-            )
-
-        if append_chempots:
-            for key, value in single_chempot_dict.items():
-                concentrations[f"μ_{key} (eV)"] = value
-        if effective_dopant_concentration is not None:
-            concentrations["Dopant (cm^-3)"] = effective_dopant_concentration
-
-        return concentrations
+        return self._append_chempots_and_dopant(
+            concentrations, single_chempot_dict, effective_dopant_concentration, append_chempots
+        )
 
     def _check_temperature_settings(
         self,
-        annealing_temperature: float | list[float] | None = None,
-        temperature: float | list[float] = 300,
-        quenched_temperature: float | list[float] = 300,
+        annealing_temperature: float | range | list[float] | np.ndarray | None = None,
+        temperature: float | range | list[float] | np.ndarray = 300,
+        quenched_temperature: float | range | list[float] | np.ndarray = 300,
         range=False,
     ):
         """
@@ -5842,6 +6555,8 @@ class FermiSolver(MSONable):
         quenched_temperature: float = 300,
         temperature: float = 300,
         effective_dopant_concentration: float | None = None,
+        delta_VBM: float | Callable = 0.0,
+        delta_CBM: float | Callable = 0.0,
         delta_gap: float | Callable = 0.0,
         per_charge: bool = True,
         per_site: bool = False,
@@ -5853,8 +6568,8 @@ class FermiSolver(MSONable):
         site_competition: bool | str = True,
         **user_kwargs,
     ) -> pd.DataFrame:
-        PseudoSolveFunc: TypeAlias = Callable[..., pd.DataFrame]  # 'type aliases' for function signatures
-        EquilibriumSolveFunc: TypeAlias = Callable[..., pd.DataFrame]
+        type PseudoSolveFunc = Callable[..., pd.DataFrame]  # 'type aliases' for function signatures
+        type EquilibriumSolveFunc = Callable[..., pd.DataFrame]
         solve_func: PseudoSolveFunc | EquilibriumSolveFunc = (
             self._pseudo_equilibrium_solve
             if annealing_temperature is not None
@@ -5876,9 +6591,11 @@ class FermiSolver(MSONable):
                 {
                     "annealing_temperature": annealing_temperature,
                     "quenched_temperature": quenched_temperature,
+                    "delta_VBM": delta_VBM,
+                    "delta_CBM": delta_CBM,
                     "delta_gap": delta_gap,
                     "return_annealing_values": return_annealing_values,
-                    "free_defects": free_defects,  # type: ignore
+                    "free_defects": free_defects,
                     "fix_charge_states": fix_charge_states,
                 }
             )
@@ -5890,21 +6607,23 @@ class FermiSolver(MSONable):
 
     # TODO: Should have a general ``scan()`` function, which takes in all variables, determines which
     #  are ranges/iterables to scan over (i.e. multi-dimension), and then calls the appropriate
-    #  ``scan_...``  function(s) to scan over
-    #  each N-dimensions, concatenates and returns the result
+    #  ``scan_...``  function(s) to scan over each N-dimensions, concatenates and returns the result
     # TODO: Related, can implement joblib Parallel / multiprocessing processing with smart batch size
     #  choices to make this much faster as well, if wanted. Smartest way would be to refactor all the
     #  internal pd.concat loops over self._solve to use a separate calc function, which internally
-    #  determines parallelisation speedup and batch size based on grid size, and acts accordingly
+    #  determines parallelisation speedup and batch size based on grid size, and acts accordingly (within
+    #  the general ``scan`` function?)
     def scan_temperature(
         self,
-        annealing_temperature_range: float | list[float] | None = None,
-        quenched_temperature_range: float | list[float] = 300,
-        temperature_range: float | list[float] = 300,
+        annealing_temperature_range: float | range | list[float] | np.ndarray | None = None,
+        quenched_temperature_range: float | range | list[float] | np.ndarray = 300,
+        temperature_range: float | range | list[float] | np.ndarray = 300,
         chempots: dict[str, float] | None = None,
         limit: str | None = None,
         el_refs: dict[str, float] | None = None,
         effective_dopant_concentration: float | None = None,
+        delta_VBM: float | Callable = 0.0,
+        delta_CBM: float | Callable = 0.0,
         delta_gap: float | Callable = 0.0,
         per_charge: bool = True,
         per_site: bool = False,
@@ -5934,7 +6653,7 @@ class FermiSolver(MSONable):
         See ``_(pseudo_)equilibrium_solve`` docstrings for more details.
 
         Args:
-            annealing_temperature_range (Optional[Union[float, list[float]]]):
+            annealing_temperature_range (float | list[float] | None):
                 Temperature range in Kelvin at which to calculate the high
                 temperature (fixed) total defect concentrations, which should
                 correspond to the highest temperature during annealing /
@@ -5942,14 +6661,14 @@ class FermiSolver(MSONable):
                 defect concentrations) within the frozen defect approach.
                 Default is ``None`` (uses ``temperature_range`` under
                 thermodynamic equilibrium).
-            quenched_temperature_range (Union[float, list[float]]):
+            quenched_temperature_range (float | list[float]):
                 Temperature, or range of temperatures, in Kelvin at which to
                 calculate the self-consistent (constrained equilibrium) Fermi
                 level and carrier concentrations, given the fixed total
                 concentrations, which should correspond to operating
                 temperature of the material (typically room temperature).
                 Default is just 300 K.
-            temperature_range (Union[float, list[float]]):
+            temperature_range (float | list[float]):
                 Temperature range to solve over, under thermodynamic
                 equilibrium (if ``annealing_temperature_range`` is not
                 specified). Defaults to just 300 K.
@@ -5988,7 +6707,7 @@ class FermiSolver(MSONable):
                   potential limit in the ``chempots`` dict.
                 - ``"X-rich"/"X-poor"`` where ``X`` is an element in the
                   system, in which case the most X-rich/poor limit will be used
-                  (e.g. "Li-rich").
+                  (e.g. "Li-rich") -- see |get_X_rich_poor_limit|.
                 - A key in ``(self.defect_thermodynamics.)chempots["limits"]``.
 
                 The latter two options can only be used if ``chempots`` is in
@@ -6008,7 +6727,7 @@ class FermiSolver(MSONable):
                 same input options) to set the default elemental reference
                 energies for all calculations.
                 (Default: None)
-            effective_dopant_concentration (Optional[float]):
+            effective_dopant_concentration (float | None):
                 The fixed concentration (in cm^-3) of an arbitrary dopant or
                 impurity in the material. This value is included in the charge
                 neutrality condition to analyse the Fermi level and doping
@@ -6018,18 +6737,32 @@ class FermiSolver(MSONable):
                 ``q``, the input should be ``q * 'Dopant Concentration'``.
                 Defaults to ``None``, corresponding to no additional extrinsic
                 dopant.
+            delta_VBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the VBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the valence band)
+                while defect levels remain fixed. Can be a value or a function
+                of annealing temperature, e.g. ``lambda T: -2e-4*T``. Default
+                is ``0.0`` (no VBM shift).
+            delta_CBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the CBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the conduction
+                band) while defect levels remain fixed. Can be a value or a
+                function of annealing temperature, e.g. ``lambda T: -2e-4*T``.
+                Default is ``0.0`` (no CBM shift).
             delta_gap (float | Callable):
-                Change in band gap (in eV) of the host material at the
-                annealing temperature (e.g. due to thermal renormalisation),
-                relative to the original band gap of ``FermiSolver.bulk_dos``
-                (assumed to correspond to the quenched temperature). If set,
-                applies a scissor correction to ``bulk_dos`` which
-                re-normalises the band gap symmetrically about the VBM and CBM
-                (i.e. assuming equal up/downshifts of the band-edges around
-                their original eigenvalues) while the defect levels remain
-                fixed. Can be a value (in eV), or a function with annealing
-                temperature as input; e.g. ``lambda T: -1e-6*500**2``.
-                Default is 0 (no gap shifting).
+                (Deprecated, to be removed in v4.1; use ``delta_VBM``/
+                ``delta_CBM`` instead.) Change in band gap (in eV) of the
+                host material at the annealing temperature, assuming symmetric
+                renormalisation about the VBM and CBM (i.e. assuming equal
+                up/downshifts of the band-edges around their original
+                eigenvalues -> ``delta_VBM = -delta_gap/2``,
+                ``delta_CBM = +delta_gap/2``. Default is ``0.0`` (no shift).
+                ``delta_VBM`` and ``delta_CBM`` take priority over
+                ``delta_gap``.
             per_charge (bool):
                 Whether to break down the defect concentrations into individual
                 defect charge states (e.g. ``v_Cd_0``, ``v_Cd_-1``,
@@ -6037,13 +6770,16 @@ class FermiSolver(MSONable):
             per_site (bool):
                 Whether to also return the concentrations as per-site
                 concentrations in percent (i.e. concentration divided by
-                ``DefectEntry.bulk_site_concentration``). Not supported for the
+                |bulk_site_concentration|). Not supported for the
                 ``py-sc-fermi`` backend. Default is ``False``.
             return_annealing_values (bool):
                 If True, also returns the Fermi level, electron and hole
-                concentrations at the annealing temperatures. Only supported
-                with the ``doped`` backend. (default: ``False``)
-            fixed_defects (Optional[dict[str, float]]):
+                concentrations and defect concentrations at the annealing
+                temperature. The Fermi level is given with respect to
+                ``DefectThermodynamics.vbm`` (i.e. the quenched VBM, same
+                reference as the returned (quenched) Fermi level). Default is
+                ``False``.
+            fixed_defects (dict[str, float] | None):
                 A dictionary of defect concentrations to fix regardless of
                 chemical potentials / temperature / Fermi level, in the format:
                 ``{defect_name: concentration}``, where ``defect_name`` is the
@@ -6055,7 +6791,7 @@ class FermiSolver(MSONable):
                 specific defects regardless of the chemical potentials, or
                 anneal-quench procedure (e.g. to simulate the effect of a fixed
                 impurity concentration). Defaults to ``None``.
-            free_defects (Optional[list[str]]):
+            free_defects (list[str] | None):
                 A list of defects (without charge states) to be excluded from
                 high-temperature concentration fixing. Useful for highly mobile
                 defects that are not expected to be "frozen-in" upon quenching.
@@ -6093,7 +6829,7 @@ class FermiSolver(MSONable):
                 output ``DataFrame``.
             **kwargs:
                 Additional keyword arguments to pass to ``scissor_dos`` (if
-                ``delta_gap`` is not 0).
+                ``delta_VBM``, ``delta_CBM`` or ``delta_gap`` are not 0).
 
         Returns:
             pd.DataFrame:
@@ -6102,17 +6838,12 @@ class FermiSolver(MSONable):
         self._check_temperature_settings(
             annealing_temperature_range, temperature_range, quenched_temperature_range, range=True
         )
-        # Ensure temperature ranges are lists:
-        temperature_list = _ensure_list(temperature_range)
-        annealing_temperature_list = _ensure_list(annealing_temperature_range)  # returns None if None
-        quenched_temperature_list = _ensure_list(quenched_temperature_range)
-
         single_chempot_dict, el_refs = self._get_single_chempot_dict(limit, chempots, el_refs)
 
-        temp_args = product(  # type: ignore
+        temp_args = product(  # scalars (or ``None`` annealing temperature) -> single-value lists
             *(
                 i if isinstance(i, Iterable) else [i]
-                for i in [annealing_temperature_list, quenched_temperature_list, temperature_list]
+                for i in [annealing_temperature_range, quenched_temperature_range, temperature_range]
             )
         )
         return pd.concat(
@@ -6124,6 +6855,8 @@ class FermiSolver(MSONable):
                     quenched_temperature=quenched_temperature,
                     temperature=temperature,
                     effective_dopant_concentration=effective_dopant_concentration,
+                    delta_VBM=delta_VBM,
+                    delta_CBM=delta_CBM,
                     delta_gap=delta_gap,
                     per_charge=per_charge,
                     per_site=per_site,
@@ -6140,13 +6873,15 @@ class FermiSolver(MSONable):
 
     def scan_dopant_concentration(
         self,
-        effective_dopant_concentration_range: float | list[float],
+        effective_dopant_concentration_range: float | range | list | np.ndarray,
         annealing_temperature: float | None = None,
         quenched_temperature: float = 300,
         temperature: float = 300,
         chempots: dict[str, float] | None = None,
         limit: str | None = None,
         el_refs: dict[str, float] | None = None,
+        delta_VBM: float | Callable = 0.0,
+        delta_CBM: float | Callable = 0.0,
         delta_gap: float | Callable = 0.0,
         per_charge: bool = True,
         per_site: bool = False,
@@ -6174,7 +6909,7 @@ class FermiSolver(MSONable):
         See ``_(pseudo_)equilibrium_solve`` docstrings for more details.
 
         Args:
-            effective_dopant_concentration_range (Union[float, list[float]]):
+            effective_dopant_concentration_range (float | list[float]):
                 The range of effective dopant concentrations to solve over.
                 This can be a single value or a list of values representing
                 different concentrations. These are taken as fixed
@@ -6185,7 +6920,7 @@ class FermiSolver(MSONable):
                 Positive values correspond to donor doping, while negative
                 values correspond to acceptor doping. For dopants of charge
                 ``q``, the input should be ``q * 'Dopant Concentration'``.
-            annealing_temperature (Optional[float]):
+            annealing_temperature (float | None):
                 Temperature in Kelvin at which to calculate the high
                 temperature (fixed) total defect concentrations, which should
                 correspond to the highest temperature during annealing /
@@ -6239,7 +6974,7 @@ class FermiSolver(MSONable):
                   potential limit in the ``chempots`` dict.
                 - ``"X-rich"/"X-poor"`` where ``X`` is an element in the
                   system, in which case the most X-rich/poor limit will be used
-                  (e.g. "Li-rich").
+                  (e.g. "Li-rich") -- see |get_X_rich_poor_limit|.
                 - A key in ``(self.defect_thermodynamics.)chempots["limits"]``.
 
                 The latter two options can only be used if ``chempots`` is in
@@ -6259,18 +6994,32 @@ class FermiSolver(MSONable):
                 same input options) to set the default elemental reference
                 energies for all calculations.
                 (Default: None)
+            delta_VBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the VBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the valence band)
+                while defect levels remain fixed. Can be a value or a function
+                of annealing temperature, e.g. ``lambda T: -2e-4*T``. Default
+                is ``0.0`` (no VBM shift).
+            delta_CBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the CBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the conduction
+                band) while defect levels remain fixed. Can be a value or a
+                function of annealing temperature, e.g. ``lambda T: -2e-4*T``.
+                Default is ``0.0`` (no CBM shift).
             delta_gap (float | Callable):
-                Change in band gap (in eV) of the host material at the
-                annealing temperature (e.g. due to thermal renormalisation),
-                relative to the original band gap of ``FermiSolver.bulk_dos``
-                (assumed to correspond to the quenched temperature). If set,
-                applies a scissor correction to ``bulk_dos`` which
-                re-normalises the band gap symmetrically about the VBM and CBM
-                (i.e. assuming equal up/downshifts of the band-edges around
-                their original eigenvalues) while the defect levels remain
-                fixed. Can be a value (in eV), or a function with annealing
-                temperature as input; e.g. ``lambda T: -1e-6*500**2``.
-                Default is 0 (no gap shifting).
+                (Deprecated, to be removed in v4.1; use ``delta_VBM``/
+                ``delta_CBM`` instead.) Change in band gap (in eV) of the
+                host material at the annealing temperature, assuming symmetric
+                renormalisation about the VBM and CBM (i.e. assuming equal
+                up/downshifts of the band-edges around their original
+                eigenvalues -> ``delta_VBM = -delta_gap/2``,
+                ``delta_CBM = +delta_gap/2``. Default is ``0.0`` (no shift).
+                ``delta_VBM`` and ``delta_CBM`` take priority over
+                ``delta_gap``.
             per_charge (bool):
                 Whether to break down the defect concentrations into individual
                 defect charge states (e.g. ``v_Cd_0``, ``v_Cd_-1``, ``v_Cd_-2``
@@ -6278,13 +7027,16 @@ class FermiSolver(MSONable):
             per_site (bool):
                 Whether to also return the concentrations as per-site
                 concentrations in percent (i.e. concentration divided by
-                ``DefectEntry.bulk_site_concentration``). Not supported for the
+                |bulk_site_concentration|). Not supported for the
                 ``py-sc-fermi`` backend. Default is ``False``.
             return_annealing_values (bool):
                 If True, also returns the Fermi level, electron and hole
-                concentrations at the annealing temperatures. Only supported
-                with the ``doped`` backend. (default: ``False``)
-            fixed_defects (Optional[dict[str, float]]):
+                concentrations and defect concentrations at the annealing
+                temperature. The Fermi level is given with respect to
+                ``DefectThermodynamics.vbm`` (i.e. the quenched VBM, same
+                reference as the returned (quenched) Fermi level). Default is
+                ``False``.
+            fixed_defects (dict[str, float] | None):
                 A dictionary of defect concentrations to fix regardless of
                 chemical potentials / temperature / Fermi level, in the format:
                 ``{defect_name: concentration}``, where ``defect_name`` is the
@@ -6296,7 +7048,7 @@ class FermiSolver(MSONable):
                 specific defects regardless of the chemical potentials, or
                 anneal-quench procedure (e.g. to simulate the effect of a fixed
                 impurity concentration). Defaults to ``None``.
-            free_defects (Optional[list[str]]):
+            free_defects (list[str] | None):
                 A list of defects (without charge states) to be excluded from
                 high-temperature concentration fixing. Useful for highly mobile
                 defects that are not expected to be "frozen-in" upon quenching.
@@ -6334,7 +7086,7 @@ class FermiSolver(MSONable):
                 output ``DataFrame``.
             **kwargs:
                 Additional keyword arguments to pass to ``scissor_dos`` (if
-                ``delta_gap`` is not 0).
+                ``delta_VBM``, ``delta_CBM`` or ``delta_gap`` are not 0).
 
         Returns:
             pd.DataFrame:
@@ -6344,7 +7096,7 @@ class FermiSolver(MSONable):
                 concentration.
         """
         self._check_temperature_settings(annealing_temperature, temperature, quenched_temperature)
-        effective_dopant_concentration_list = _ensure_list(effective_dopant_concentration_range)
+        effective_dopant_concentration_list = np.atleast_1d(effective_dopant_concentration_range)
 
         single_chempot_dict, el_refs = self._get_single_chempot_dict(limit, chempots, el_refs)
 
@@ -6357,6 +7109,8 @@ class FermiSolver(MSONable):
                     quenched_temperature=quenched_temperature,
                     temperature=temperature,
                     effective_dopant_concentration=effective_dopant_concentration,
+                    delta_VBM=delta_VBM,
+                    delta_CBM=delta_CBM,
                     delta_gap=delta_gap,
                     per_charge=per_charge,
                     per_site=per_site,
@@ -6371,260 +7125,6 @@ class FermiSolver(MSONable):
             ]
         )
 
-    def interpolate_chempots(
-        self,
-        n_points: int = 10,
-        chempots: list[dict] | dict | None = None,
-        limits: list[str] | None = None,
-        el_refs: dict[str, float] | None = None,
-        annealing_temperature: float | None = None,
-        quenched_temperature: float = 300,
-        temperature: float = 300,
-        effective_dopant_concentration: float | None = None,
-        delta_gap: float | Callable = 0.0,
-        per_charge: bool = True,
-        per_site: bool = False,
-        return_annealing_values: bool = False,
-        fixed_defects: dict[str, float] | None = None,
-        free_defects: list[str] | None = None,
-        fix_charge_states: bool = False,
-        site_competition: bool | str = True,
-        **kwargs,
-    ) -> pd.DataFrame:
-        r"""
-        Interpolate between `two` sets of chemical potentials and solve for the
-        defect concentrations and Fermi level at each interpolated point.
-
-        Chemical potentials can be interpolated between two sets of chemical
-        potential dictionaries/values, or between two specified limits. If you
-        want to scan over a >=2D grid of chemical potentials, you should use
-        ``scan_chemical_potential_grid`` instead.
-
-        If ``annealing_temperature`` (and ``quenched_temperature``; 300 K by
-        default) are specified, then the frozen defect approximation is
-        employed, whereby total defect concentrations are calculated at the
-        elevated annealing temperature, then fixed at these values (unless
-        ``free_defects`` or ``fix_charge_states`` are specified) and the Fermi
-        level and relative charge state populations are recalculated at the
-        quenched temperature. Otherwise, if only ``temperature`` is specified,
-        then the Fermi level and defect/carrier concentrations are calculated
-        assuming thermodynamic equilibrium at that temperature.
-
-        See ``_(pseudo_)equilibrium_solve`` docstrings for more details.
-
-        Args:
-            n_points (int):
-                The number of points to generate between chemical potential
-                end points. Defaults to 10.
-            chempots (Optional[list[dict]]):
-                The chemical potentials to interpolate between. This can be
-                either a list containing two dictionaries, each representing
-                a set of chemical potentials for a single limit (in the format:
-                ``{element symbol: chemical potential}``) to interpolate
-                between, or can be a single chemical potentials dictionary in
-                the ``doped`` format (i.e.
-                ``{"limits": [{'limit': [chempot_dict]}], ...}``) -- in which
-                case ``limits`` must be specified to pick the end-points to
-                interpolate between.
-
-                If ``None`` (default), will use
-                ``self.defect_thermodynamics.chempots``. Note that you can also
-                set ``FermiSolver.defect_thermodynamics.chempots = ...``
-                or ``DefectThermodynamics.chempots = ...`` (with the same input
-                options) to set the default chemical potentials for all
-                calculations.
-
-                If manually specifying chemical potentials with a list of two
-                dictionaries, you can also set the ``el_refs`` option with the
-                DFT reference energies of the elemental phases if desired, in
-                which case it is the formal chemical potentials (i.e. relative
-                to the elemental references) that should be given here,
-                otherwise the absolute (DFT) chemical potentials should be
-                given.
-            limits (Optional[list[str]]):
-                The chemical potential limits to interpolate between, as a list
-                containing two strings. Each string should be in the format
-                ``"X-rich"/"X-poor"``, where X is an element in the system, or
-                a key in ``(self.defect_thermodynamics.)chempots["limits"]``.
-
-                If not provided, ``chempots`` must be specified as a list of
-                two single chemical potential dictionaries for single limits,
-                or must be a binary system with only 2 limits in ``chempots``.
-            el_refs (dict):
-                Dictionary of elemental reference energies for the chemical
-                potentials in the format:
-                ``{element symbol: reference energy}`` (to determine the formal
-                chemical potentials, when ``chempots`` has been manually
-                specified as ``[{element symbol: chemical potential}, ...]``).
-                Unnecessary if ``chempots`` is provided/present in format
-                generated by ``doped`` (i.e.
-                ``{"limits": [{'limit': [chempot_dict]}], ...}``).
-
-                One can also set ``DefectThermodynamics.el_refs = ...`` or
-                ``FermiSolver.defect_thermodynamics.el_refs = ...`` (with the
-                same input options) to set the default elemental reference
-                energies for all calculations.
-                (Default: None)
-            annealing_temperature (Optional[float]):
-                Temperature in Kelvin at which to calculate the high
-                temperature (fixed) total defect concentrations, which should
-                correspond to the highest temperature during annealing /
-                synthesis of the material (at which we assume equilibrium
-                defect concentrations) within the frozen defect approach.
-                Default is ``None`` (uses ``temperature`` under thermodynamic
-                equilibrium).
-            quenched_temperature (float):
-                Temperature in Kelvin at which to calculate the self-consistent
-                (constrained equilibrium) Fermi level and carrier
-                concentrations, given the fixed total concentrations, which
-                should correspond to operating temperature of the material
-                (typically room temperature). Defaults to 300 K.
-            temperature (float):
-                The temperature at which to solve for defect concentrations
-                and Fermi level, under thermodynamic equilibrium (if
-                ``annealing_temperature`` is not specified).
-                Defaults to 300 K.
-            effective_dopant_concentration (Optional[float]):
-                The fixed concentration (in cm^-3) of an arbitrary dopant or
-                impurity in the material. This value is included in the charge
-                neutrality condition to analyse the Fermi level and doping
-                response under hypothetical doping conditions.
-                A positive value corresponds to donor doping, while a negative
-                value corresponds to acceptor doping. For dopants of charge
-                ``q``, the input should be ``q * 'Dopant Concentration'``.
-                Defaults to ``None``, corresponding to no additional extrinsic
-                dopant.
-            delta_gap (float | Callable):
-                Change in band gap (in eV) of the host material at the
-                annealing temperature (e.g. due to thermal renormalisation),
-                relative to the original band gap of ``FermiSolver.bulk_dos``
-                (assumed to correspond to the quenched temperature). If set,
-                applies a scissor correction to ``bulk_dos`` which
-                re-normalises the band gap symmetrically about the VBM and CBM
-                (i.e. assuming equal up/downshifts of the band-edges around
-                their original eigenvalues) while the defect levels remain
-                fixed. Can be a value (in eV), or a function with annealing
-                temperature as input; e.g. ``lambda T: -1e-6*500**2``.
-                Default is 0 (no gap shifting).
-            per_charge (bool):
-                Whether to break down the defect concentrations into individual
-                defect charge states (e.g. ``v_Cd_0``, ``v_Cd_-1``,
-                ``v_Cd_-2`` instead of ``v_Cd``). Default is ``True``.
-            per_site (bool):
-                Whether to also return the concentrations as per-site
-                concentrations in percent (i.e. concentration divided by
-                ``DefectEntry.bulk_site_concentration``). Not supported for the
-                ``py-sc-fermi`` backend. Default is ``False``.
-            return_annealing_values (bool):
-                If True, also returns the Fermi level, electron and hole
-                concentrations at the annealing temperatures. Only supported
-                with the ``doped`` backend. (default: ``False``)
-            fixed_defects (Optional[dict[str, float]]):
-                A dictionary of defect concentrations to fix regardless of
-                chemical potentials / temperature / Fermi level, in the format:
-                ``{defect_name: concentration}``, where ``defect_name`` is the
-                name of a defect entry without (e.g. ``"v_O"``) or with (e.g.
-                ``"v_O_+2"``) the charge state; which will then fix either the
-                total concentration of that defect or only the concentration
-                for the specified charge state. Concentrations should be given
-                in cm^-3. This can be used to fix the concentrations of
-                specific defects regardless of the chemical potentials, or
-                anneal-quench procedure (e.g. to simulate the effect of a fixed
-                impurity concentration). Defaults to ``None``.
-            free_defects (Optional[list[str]]):
-                A list of defects (without charge states) to be excluded from
-                high-temperature concentration fixing. Useful for highly mobile
-                defects that are not expected to be "frozen-in" upon quenching.
-                Any defects whose names begin with a string in this list will
-                be excluded from high-temperature concentration fixing (e.g.
-                ``"v_"`` will match all vacancy defects with
-                ``doped``\-formatted names). Defaults to ``None``.
-            fix_charge_states (bool):
-                Whether to fix the concentrations of individual defect charge
-                states (``True``) or allow charge states to vary while keeping
-                total defect concentrations fixed (``False``) upon quenching.
-                Not expected to be physically sensible in most cases.
-                Defaults to ``False``.
-            site_competition (bool | str):
-                If ``True`` (default), uses the updated Fermi-Dirac-like
-                formula for defect concentrations, which accounts for defect
-                site competition at high concentrations (see Kasamatsu et al.
-                (10.1016/j.ssi.2010.11.022) appendix for derivation -- updated
-                here to additionally account for configurational degeneracies
-                ``g`` (see https://doi.org/10.1039/D3CS00432E)), which gives
-                the following defect concentration equation:
-                ``N_X = N*[g*exp(-E/kT) / (1 + sum(g_i*exp(-E_i/kT)))]``
-                (https://doi.org/10.1038/s41578-025-00879-y,
-                https://doi.org/10.1021/jacs.5c07104) where ``i`` runs over
-                all defects which occupy the same site.
-                Note that this option is only supported for the ``doped``
-                backend. If ``False`` (or using the ``py-sc-fermi`` backend),
-                uses the standard dilute limit approximation.
-
-                Alternatively ``site_competition`` can be set to a string
-                (``"verbose"``), which will give the same behaviour as ``True``
-                as well as including the lattice site indices (used to
-                determine which defects will compete for the same sites) in the
-                output ``DataFrame``.
-            **kwargs:
-                Additional keyword arguments to pass to ``scissor_dos`` (if
-                ``delta_gap`` is not 0).
-
-        Returns:
-            pd.DataFrame:
-                A ``DataFrame`` containing the defect and carrier
-                concentrations for each interpolated set of chemical
-                potentials. Each row represents the concentrations for a
-                different interpolated point.
-        """
-        self._check_temperature_settings(annealing_temperature, temperature, quenched_temperature)
-
-        if isinstance(chempots, list):  # should be two single chempot dictionaries
-            if len(chempots) != 2:
-                raise ValueError(
-                    f"If `chempots` is a list, it must contain two dictionaries representing the starting "
-                    f"and ending chemical potentials. The provided list has {len(chempots)} entries!"
-                )
-            single_chempot_dict_1, single_chempot_dict_2 = chempots
-
-        else:  # should be a dictionary in the ``doped`` format or ``None``:
-            chempots, el_refs = self._get_and_check_thermo_chempots(chempots, el_refs)
-
-            if limits is None or len(limits) != 2:
-                if len(chempots["limits"]) == 2:
-                    limits = list(chempots["limits"].keys())
-                else:
-                    raise ValueError(
-                        f"If `chempots` is not provided as a list, then `limits` must be a list "
-                        f"containing two strings representing the chemical potential limits to "
-                        f"interpolate between. The provided `limits` is: {limits}."
-                    )
-
-            single_chempot_dict_1, el_refs = self._get_single_chempot_dict(limits[0], chempots, el_refs)
-            single_chempot_dict_2, el_refs = self._get_single_chempot_dict(limits[1], chempots, el_refs)
-
-        interpolated_chempots = get_interpolated_chempots(
-            single_chempot_dict_1, single_chempot_dict_2, n_points
-        )
-
-        return self.scan_chempots(
-            interpolated_chempots,
-            el_refs=el_refs,
-            annealing_temperature=annealing_temperature,
-            quenched_temperature=quenched_temperature,
-            temperature=temperature,
-            effective_dopant_concentration=effective_dopant_concentration,
-            delta_gap=delta_gap,
-            per_charge=per_charge,
-            per_site=per_site,
-            return_annealing_values=return_annealing_values,
-            fixed_defects=fixed_defects,
-            free_defects=free_defects,
-            fix_charge_states=fix_charge_states,
-            site_competition=site_competition,
-            **kwargs,
-        )
-
     def scan_chempots(
         self,
         chempots: list[dict[str, float]] | dict[str, dict] | None = None,
@@ -6634,6 +7134,8 @@ class FermiSolver(MSONable):
         quenched_temperature: float = 300,
         temperature: float = 300,
         effective_dopant_concentration: float | None = None,
+        delta_VBM: float | Callable = 0.0,
+        delta_CBM: float | Callable = 0.0,
         delta_gap: float | Callable = 0.0,
         per_charge: bool = True,
         per_site: bool = False,
@@ -6651,9 +7153,11 @@ class FermiSolver(MSONable):
         Note that this function only solves for the Fermi level and
         defect/carrier concentrations `at the given chemical potentials` (and
         not at any points between them), whereas
-        ``scan_chemical_potential_grid``, ``interpolate_chempots`` and
-        ``optimise`` scan over the grid/points `between` given chemical
-        potentials (typically chemical potential limits), which may be desired.
+        :meth:`scan_chemical_potential_grid` and :meth:`optimise` scan over the
+        grid/points `between` given chemical potentials (typically chemical
+        potential limits), which may be desired. To scan along a line between
+        two specific chemical potential points, pass the output of
+        :func:`get_interpolated_chempots` as the input ``chempots`` here.
 
         If ``annealing_temperature`` (and ``quenched_temperature``; 300 K by
         default) are specified, then the frozen defect approximation is
@@ -6668,7 +7172,7 @@ class FermiSolver(MSONable):
         See ``_(pseudo_)equilibrium_solve`` docstrings for more details.
 
         Args:
-            chempots (Optional[Union[list[dict], dict]]):
+            chempots (list[dict] | dict | None):
                 The chemical potentials to scan over. This can be either a list
                 containing dictionaries of a set of chemical potentials for a
                 `single` limit (in the format:
@@ -6693,12 +7197,13 @@ class FermiSolver(MSONable):
                 to the elemental references) that should be given here,
                 otherwise the absolute (DFT) chemical potentials should be
                 given.
-            limits (Optional[list[str]]):
+            limits (list[str] | None):
                 The chemical potential limits to scan over, as a list of
                 strings, if ``chempots`` was provided / is present in the
                 ``doped`` format. Each string should be in the format
-                ``"X-rich"/"X-poor"``, where X is an element in the system, or
-                a key in ``(self.defect_thermodynamics.)chempots["limits"]``.
+                ``"X-rich"/"X-poor"`` (see |get_X_rich_poor_limit|), where X is
+                an element in the system, or a key in
+                ``(self.defect_thermodynamics.)chempots["limits"]``.
 
                 If ``None`` (default) and ``chempots`` is in the ``doped``
                 format (rather than a list of single chemical potential
@@ -6718,7 +7223,7 @@ class FermiSolver(MSONable):
                 same input options) to set the default elemental reference
                 energies for all calculations.
                 (Default: None)
-            annealing_temperature (Optional[float]):
+            annealing_temperature (float | None):
                 Temperature in Kelvin at which to calculate the high
                 temperature (fixed) total defect concentrations, which should
                 correspond to the highest temperature during annealing /
@@ -6737,7 +7242,7 @@ class FermiSolver(MSONable):
                 and Fermi level, under thermodynamic equilibrium (if
                 ``annealing_temperature`` is not specified).
                 Defaults to 300 K.
-            effective_dopant_concentration (Optional[float]):
+            effective_dopant_concentration (float | None):
                 The fixed concentration (in cm^-3) of an arbitrary dopant or
                 impurity in the material. This value is included in the charge
                 neutrality condition to analyse the Fermi level and doping
@@ -6747,18 +7252,32 @@ class FermiSolver(MSONable):
                 ``q``, the input should be ``q * 'Dopant Concentration'``.
                 Defaults to ``None``, corresponding to no additional extrinsic
                 dopant.
+            delta_VBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the VBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the valence band)
+                while defect levels remain fixed. Can be a value or a function
+                of annealing temperature, e.g. ``lambda T: -2e-4*T``. Default
+                is ``0.0`` (no VBM shift).
+            delta_CBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the CBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the conduction
+                band) while defect levels remain fixed. Can be a value or a
+                function of annealing temperature, e.g. ``lambda T: -2e-4*T``.
+                Default is ``0.0`` (no CBM shift).
             delta_gap (float | Callable):
-                Change in band gap (in eV) of the host material at the
-                annealing temperature (e.g. due to thermal renormalisation),
-                relative to the original band gap of ``FermiSolver.bulk_dos``
-                (assumed to correspond to the quenched temperature). If set,
-                applies a scissor correction to ``bulk_dos`` which
-                re-normalises the band gap symmetrically about the VBM and CBM
-                (i.e. assuming equal up/downshifts of the band-edges around
-                their original eigenvalues) while the defect levels remain
-                fixed. Can be a value (in eV), or a function with annealing
-                temperature as input; e.g. ``lambda T: -1e-6*500**2``.
-                Default is 0 (no gap shifting).
+                (Deprecated, to be removed in v4.1; use ``delta_VBM``/
+                ``delta_CBM`` instead.) Change in band gap (in eV) of the
+                host material at the annealing temperature, assuming symmetric
+                renormalisation about the VBM and CBM (i.e. assuming equal
+                up/downshifts of the band-edges around their original
+                eigenvalues -> ``delta_VBM = -delta_gap/2``,
+                ``delta_CBM = +delta_gap/2``. Default is ``0.0`` (no shift).
+                ``delta_VBM`` and ``delta_CBM`` take priority over
+                ``delta_gap``.
             per_charge (bool):
                 Whether to break down the defect concentrations into individual
                 defect charge states (e.g. ``v_Cd_0``, ``v_Cd_-1``,
@@ -6766,13 +7285,16 @@ class FermiSolver(MSONable):
             per_site (bool):
                 Whether to also return the concentrations as per-site
                 concentrations in percent (i.e. concentration divided by
-                ``DefectEntry.bulk_site_concentration``). Not supported for the
+                |bulk_site_concentration|). Not supported for the
                 ``py-sc-fermi`` backend. Default is ``False``.
             return_annealing_values (bool):
                 If True, also returns the Fermi level, electron and hole
-                concentrations at the annealing temperatures. Only supported
-                with the ``doped`` backend. (default: ``False``)
-            fixed_defects (Optional[dict[str, float]]):
+                concentrations and defect concentrations at the annealing
+                temperature. The Fermi level is given with respect to
+                ``DefectThermodynamics.vbm`` (i.e. the quenched VBM, same
+                reference as the returned (quenched) Fermi level). Default is
+                ``False``.
+            fixed_defects (dict[str, float] | None):
                 A dictionary of defect concentrations to fix regardless of
                 chemical potentials / temperature / Fermi level, in the format:
                 ``{defect_name: concentration}``, where ``defect_name`` is the
@@ -6782,7 +7304,7 @@ class FermiSolver(MSONable):
                 for the specified charge state. Concentrations should be given
                 in cm^-3. This can be used to simulate the effect of a fixed
                 impurity concentration. Defaults to ``None``.
-            free_defects (Optional[list[str]]):
+            free_defects (list[str] | None):
                 A list of defects (without charge states) to be excluded from
                 high-temperature concentration fixing. Useful for highly mobile
                 defects that are not expected to be "frozen-in" upon quenching.
@@ -6819,7 +7341,7 @@ class FermiSolver(MSONable):
                 output ``DataFrame``.
             **kwargs:
                 Additional keyword arguments to pass to ``scissor_dos`` (if
-                ``delta_gap`` is not 0).
+                ``delta_VBM``, ``delta_CBM`` or ``delta_gap`` are not 0).
 
         Returns:
             pd.DataFrame:
@@ -6852,6 +7374,8 @@ class FermiSolver(MSONable):
                     quenched_temperature=quenched_temperature,
                     temperature=temperature,
                     effective_dopant_concentration=effective_dopant_concentration,
+                    delta_VBM=delta_VBM,
+                    delta_CBM=delta_CBM,
                     delta_gap=delta_gap,
                     per_charge=per_charge,
                     per_site=per_site,
@@ -6874,6 +7398,8 @@ class FermiSolver(MSONable):
         quenched_temperature: float = 300,
         temperature: float = 300,
         effective_dopant_concentration: float | None = None,
+        delta_VBM: float | Callable = 0.0,
+        delta_CBM: float | Callable = 0.0,
         delta_gap: float | Callable = 0.0,
         per_charge: bool = True,
         per_site: bool = False,
@@ -6884,15 +7410,24 @@ class FermiSolver(MSONable):
         fix_charge_states: bool = False,
         site_competition: bool | str = True,
         cartesian: bool = False,
+        grid_kwargs: dict[str, Any] | None = None,
         **kwargs,
     ) -> pd.DataFrame:
         r"""
         Scan over a grid of chemical potentials and solve for the defect
         concentrations and Fermi level at each point.
 
-        This method generates a ``ChemicalPotentialGrid`` object from a
+        This method generates a |ChemicalPotentialGrid| object from a
         ``doped``-formatted chemical potential dictionary, and then calls
         ``_solve`` for each point in the grid.
+
+        1D chemical potential spaces -- binary systems, or any two chemical
+        potential limits of a multinary system (supplied as a two-limit
+        ``chempots`` dict) -- are scanned as uniformly-gridded line segments,
+        with output rows ordered along the line (suited to e.g. line plots).
+        Alternatively, ``scan_chempots`` with
+        :func:`get_interpolated_chempots` gives a path-ordered scan between
+        two specific chemical potential points (in any system).
 
         If ``annealing_temperature`` (and ``quenched_temperature``; 300 K by
         default) are specified, then the frozen defect approximation is
@@ -6907,7 +7442,7 @@ class FermiSolver(MSONable):
         See ``_(pseudo_)equilibrium_solve`` docstrings for more details.
 
         Args:
-            chempots (Optional[dict]):
+            chempots (dict | None):
                 Dictionary of chemical potentials to scan over, in the
                 ``doped`` format (i.e.
                 ``{"limits": [{'limit': [chempot_dict]}], ...}``) -- the format
@@ -6932,7 +7467,7 @@ class FermiSolver(MSONable):
                 large values (>= 1e5) with multinary systems can explode,
                 crashing system memory.
                 Default is 100.
-            annealing_temperature (Optional[float]):
+            annealing_temperature (float | None):
                 Temperature in Kelvin at which to calculate the high
                 temperature (fixed) total defect concentrations, which should
                 correspond to the highest temperature during annealing /
@@ -6951,7 +7486,7 @@ class FermiSolver(MSONable):
                 and Fermi level, under thermodynamic equilibrium (if
                 ``annealing_temperature`` is not specified).
                 Defaults to 300 K.
-            effective_dopant_concentration (Optional[float]):
+            effective_dopant_concentration (float | None):
                 The fixed concentration (in cm^-3) of an arbitrary dopant or
                 impurity in the material. This value is included in the charge
                 neutrality condition to analyse the Fermi level and doping
@@ -6961,18 +7496,32 @@ class FermiSolver(MSONable):
                 ``q``, the input should be ``q * 'Dopant Concentration'``.
                 Defaults to ``None``, corresponding to no additional extrinsic
                 dopant.
+            delta_VBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the VBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the valence band)
+                while defect levels remain fixed. Can be a value or a function
+                of annealing temperature, e.g. ``lambda T: -2e-4*T``. Default
+                is ``0.0`` (no VBM shift).
+            delta_CBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the CBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the conduction
+                band) while defect levels remain fixed. Can be a value or a
+                function of annealing temperature, e.g. ``lambda T: -2e-4*T``.
+                Default is ``0.0`` (no CBM shift).
             delta_gap (float | Callable):
-                Change in band gap (in eV) of the host material at the
-                annealing temperature (e.g. due to thermal renormalisation),
-                relative to the original band gap of ``FermiSolver.bulk_dos``
-                (assumed to correspond to the quenched temperature). If set,
-                applies a scissor correction to ``bulk_dos`` which
-                re-normalises the band gap symmetrically about the VBM and CBM
-                (i.e. assuming equal up/downshifts of the band-edges around
-                their original eigenvalues) while the defect levels remain
-                fixed. Can be a value (in eV), or a function with annealing
-                temperature as input; e.g. ``lambda T: -1e-6*500**2``.
-                Default is 0 (no gap shifting).
+                (Deprecated, to be removed in v4.1; use ``delta_VBM``/
+                ``delta_CBM`` instead.) Change in band gap (in eV) of the
+                host material at the annealing temperature, assuming symmetric
+                renormalisation about the VBM and CBM (i.e. assuming equal
+                up/downshifts of the band-edges around their original
+                eigenvalues -> ``delta_VBM = -delta_gap/2``,
+                ``delta_CBM = +delta_gap/2``. Default is ``0.0`` (no shift).
+                ``delta_VBM`` and ``delta_CBM`` take priority over
+                ``delta_gap``.
             per_charge (bool):
                 Whether to break down the defect concentrations into individual
                 defect charge states (e.g. ``v_Cd_0``, ``v_Cd_-1``,
@@ -6980,13 +7529,16 @@ class FermiSolver(MSONable):
             per_site (bool):
                 Whether to also return the concentrations as per-site
                 concentrations in percent (i.e. concentration divided by
-                ``DefectEntry.bulk_site_concentration``). Not supported for the
+                |bulk_site_concentration|). Not supported for the
                 ``py-sc-fermi`` backend. Default is ``False``.
             return_annealing_values (bool):
                 If True, also returns the Fermi level, electron and hole
-                concentrations at the annealing temperatures. Only supported
-                with the ``doped`` backend. (default: ``False``)
-            fixed_defects (Optional[dict[str, float]]):
+                concentrations and defect concentrations at the annealing
+                temperature. The Fermi level is given with respect to
+                ``DefectThermodynamics.vbm`` (i.e. the quenched VBM, same
+                reference as the returned (quenched) Fermi level). Default is
+                ``False``.
+            fixed_defects (dict[str, float] | None):
                 A dictionary of defect concentrations to fix regardless of
                 chemical potentials / temperature / Fermi level, in the format:
                 ``{defect_name: concentration}``, where ``defect_name`` is the
@@ -6996,7 +7548,7 @@ class FermiSolver(MSONable):
                 for the specified charge state. Concentrations should be given
                 in cm^-3. This can be used to simulate the effect of a fixed
                 impurity concentration. Defaults to ``None``.
-            free_defects (Optional[list[str]]):
+            free_defects (list[str] | None):
                 A list of defects (without charge states) to be excluded from
                 high-temperature concentration fixing. Useful for highly mobile
                 defects that are not expected to be "frozen-in" upon quenching.
@@ -7007,8 +7559,8 @@ class FermiSolver(MSONable):
             fixed_elements (dict):
                 A dictionary of chemical potentials to fix (in the format:
                 ``{column_name: value}``; e.g. ``{"Li": -2}``). See
-                :meth:`~doped.chemical_potentials.ChemicalPotentialGrid.get_constrained_grid`.
-                Only possible with >=4D chemical spaces.
+                |get_constrained_grid|. Only possible with >=3D (i.e. ternary
+                or higher) chemical spaces.
             fix_charge_states (bool):
                 Whether to fix the concentrations of individual defect charge
                 states (``True``) or allow charge states to vary while keeping
@@ -7043,9 +7595,14 @@ class FermiSolver(MSONable):
                 efficient, but means that the grid is evenly spaced in
                 barycentric ('relative') coordinates, and not necessarily in
                 Cartesian coordinates.
+            grid_kwargs (dict | None):
+                Additional keyword arguments to pass to |get_grid| for
+                controlling grid generation (e.g. ``resolution``,
+                ``max_points``, ``drop_duplicates``, ``include_vertices``).
+                Default is ``None``.
             **kwargs:
                 Additional keyword arguments to pass to ``scissor_dos`` (if
-                ``delta_gap`` is not 0).
+                ``delta_VBM``, ``delta_CBM`` or ``delta_gap`` are not 0).
 
         Returns:
             pd.DataFrame:
@@ -7055,8 +7612,14 @@ class FermiSolver(MSONable):
         """
         self._check_temperature_settings(annealing_temperature, temperature, quenched_temperature)
         chempots, el_refs = self._parse_and_check_grid_like_chempots(chempots)
-        grid = ChemicalPotentialGrid(chempots).get_grid(
-            n_points=n_points, cartesian=cartesian, fixed_elements=fixed_elements, decimal_places=6
+        grid = ChemicalPotentialGrid(chempots).get_grid(  # user-supplied ``grid_kwargs`` take precedence
+            **{
+                "n_points": n_points,
+                "cartesian": cartesian,
+                "fixed_elements": fixed_elements,
+                "decimal_places": 6,
+                **(grid_kwargs or {}),
+            }
         )
         chempot_dict_list = [
             {k.split("_")[1].split()[0]: v for k, v in chempot_series.to_dict().items()}
@@ -7069,6 +7632,8 @@ class FermiSolver(MSONable):
             quenched_temperature=quenched_temperature,
             temperature=temperature,
             effective_dopant_concentration=effective_dopant_concentration,
+            delta_VBM=delta_VBM,
+            delta_CBM=delta_CBM,
             delta_gap=delta_gap,
             per_charge=per_charge,
             return_annealing_values=return_annealing_values,
@@ -7086,7 +7651,7 @@ class FermiSolver(MSONable):
         scanning functions, checking that it is in the correct format.
 
         Args:
-            chempots (Optional[dict]):
+            chempots (dict | None):
                 Dictionary of chemical potentials to scan over, in the
                 ``doped`` format (i.e.
                 ``{"limits": [{'limit': [chempot_dict]}], ...}``) -- the format
@@ -7115,6 +7680,7 @@ class FermiSolver(MSONable):
         self,
         target: str,
         min_or_max: str = "max",
+        mode: str = "robust",
         chempots: dict | None = None,
         annealing_temperature: float | None = None,
         quenched_temperature: float = 300,
@@ -7122,6 +7688,8 @@ class FermiSolver(MSONable):
         tolerance: float = 0.01,
         n_points: int = 30,
         effective_dopant_concentration: float | None = None,
+        delta_VBM: float | Callable = 0.0,
+        delta_CBM: float | Callable = 0.0,
         delta_gap: float | Callable = 0.0,
         per_charge: bool = True,
         per_site: bool = False,
@@ -7132,19 +7700,19 @@ class FermiSolver(MSONable):
         fix_charge_states: bool = False,
         site_competition: bool | str = True,
         cartesian: bool = False,
+        max_beam_width: int | None = None,
+        initial_grid_resolution: float | None = None,
+        max_initial_points: int = 100_000,
+        n_audit_points: int | None = None,
+        polish: bool | None = None,
         **kwargs,
     ) -> pd.DataFrame:
         r"""
         Search for the chemical potentials that minimise or maximise a target
         variable, such as electron concentration, within a specified tolerance.
 
-        See ``target`` argument description below for valid choices. This
-        function iterates over a grid of chemical potentials and "zooms in" on
-        the chemical potential that either minimises or maximises the target
-        variable. The process continues until the `relative` change in the
-        target variable is less than the specified tolerance.
-
-        If ``annealing_temperature`` (and ``quenched_temperature``; 300 K by
+        See ``target`` argument description below for valid choices. If
+        ``annealing_temperature`` (and ``quenched_temperature``; 300 K by
         default) are specified, then the frozen defect approximation is
         employed, whereby total defect concentrations are calculated at the
         elevated annealing temperature, then fixed at these values (unless
@@ -7153,6 +7721,66 @@ class FermiSolver(MSONable):
         quenched temperature. Otherwise, if only ``temperature`` is specified,
         then the Fermi level and defect/carrier concentrations are calculated
         assuming thermodynamic equilibrium at that temperature.
+
+        The search operates over the polytope region of stable chemical
+        potentials, using a multi-stage global optimisation strategy:
+
+        1. A dense first-pass scan, with grid spacing set by the smoothness
+           scale of the target landscape -- given by ``kB * T_search``, where
+           ``T_search`` is the lowest temperature at which any direct-μ-coupled
+           degree of freedom still responds: kT for full equilibrium
+           (``temperature``), kT_anneal for frozen-totals anneal+quench
+           approaches, or kT_quench when ``free_defects`` are used. This is
+           overridable via ``initial_grid_resolution``, and opportunistically
+           refined toward the ``kB * min(protocol temperatures)`` floor when
+           cheap and below ``max_initial_points`` (for frozen-totals).
+           Refinement below the smoothness scale is added as a uniform
+           Cartesian overlay mesh on the smoothness-scale barycentric lattice
+           (see ``cartesian`` below).
+        2. Beam search: up to ``max_beam_width`` spatially-separated local
+           optima of the sampled landscape are taken as seeds, and an
+           independent "zoom" search (iteratively contracting the search domain
+           halfway toward the running optimum and re-scanning with
+           ``n_points``-point grids) is run for each, until the `relative`
+           change in the target value is less than ``tolerance`` on two
+           consecutive iterations.
+        3. A final local (Nelder-Mead) polish of each converged branch optimum
+           (see ``polish``), refining to solver precision.
+        4. A random audit of ``n_audit_points`` uniform samples over the full
+           stability region, re-seeding a new search branch if a significantly
+           better point is found -- making no assumptions about landscape
+           smoothness, as a backstop layer for e.g. sharp charge compensation
+           crossover points.
+
+        The global optimum over all evaluations is returned. Note that features
+        narrower than the achieved first-pass grid spacing can in principle be
+        missed -- which is why the audit layer exists -- though in practice
+        this is expected to be exceedingly rare.
+        Frozen-species totals remain smooth on their freeze-in kT scale
+        regardless of protocol, so stoichiometry-type targets are the
+        well-behaved/guaranteed case, while targets whose optimum sits `at` a
+        compensation singularity (e.g. minimising net carriers or summed defect
+        concentrations) are challenging and mostly out-of-scope for grid-based
+        methods (dedicated root-find preferred). Charge-state-resolved targets
+        (e.g. ``"v_O_+1"``) under anneal+quench sit in-between: an intermediate
+        charge state is populated (significantly) only while the quenched Fermi
+        level sits in its stability window, which can give a sharp peak at the
+        quench compensation crossover, which the sub-kT_anneal first-pass
+        refinement seeds deterministically (and the random audit
+        probabilistically). For higher confidence in challenging cases, a
+        paranoid grid spacing of ``~kT/(n_max * (1 + |q|_max))`` can be set via
+        ``initial_grid_resolution``, where ``n_max`` is the maximum number of
+        atoms added/removed per element to create a given defect (1 for point
+        defects, >=1 for complexes) and ``q_max`` is the largest absolute
+        defect charge state. This originates from: ``c ~ exp(-E_f/kT)`` with
+        ``E_f ~ -Σn_i μ_i + q*E_F``, which differentiated gives the log-slope
+        with respect to a chemical potential as:
+        ``∂ln c/∂μ_i = (n_i - q ∂E_F/∂μ_i) / kT``.
+
+        The legacy (pre-v4) single-branch greedy algorithm (sufficient in most
+        cases) can be recovered with ``mode="fast"`` (equivalent to
+        ``max_beam_width=1, initial_grid_resolution=np.inf, n_audit_points=0``
+        and ``polish=False``).
 
         See ``_(pseudo_)equilibrium_solve`` docstrings for more details.
 
@@ -7169,11 +7797,22 @@ class FermiSolver(MSONable):
                 variable. If a defect name substring is given instead (e.g.
                 ``Te_i``), then the target variable will be the summed
                 concentration of all defects with that substring in their name
-                (e.g. ``Te_i_Td_Te2.83``, ``Te_i_C3v`` etc).
+                (e.g. ``Te_i_Td_Te2.83``, ``Na_i_C3v``, ``v_Ga_-3`` etc).
             min_or_max (str):
                 Specify whether to "minimise" ("min") or "maximise" ("max";
                 default) the target variable.
-            chempots (Optional[dict]):
+            mode (str):
+                Search-settings preset: ``"robust"`` (default; the full
+                multi-stage global search described above) or ``"fast"``,
+                which matches the legacy (pre-``doped``-v4) greedy
+                single-branch search and its lower cost -- equivalent to
+                ``max_beam_width=1``, ``initial_grid_resolution=np.inf``,
+                ``n_audit_points=0``, ``polish=False``, and so can converge to
+                local (non-global) optima for multi-modal target landscapes
+                (though in practice this is rare). Any of the individual search
+                settings listed below, if explicitly set, override the ``mode``
+                preset values.
+            chempots (dict | None):
                 Dictionary of chemical potentials to scan over, in the
                 ``doped`` format (i.e.
                 ``{"limits": [{'limit': [chempot_dict]}], ...}``) -- the format
@@ -7189,7 +7828,7 @@ class FermiSolver(MSONable):
                 ``FermiSolver.defect_thermodynamics.el_refs = ...`` or
                 ``DefectThermodynamics.el_refs = ...`` if you want to update
                 the elemental reference energies for any reason.
-            annealing_temperature (Optional[float]):
+            annealing_temperature (float | None):
                 Temperature in Kelvin at which to calculate the high
                 temperature (fixed) total defect concentrations, which should
                 correspond to the highest temperature during annealing /
@@ -7209,15 +7848,19 @@ class FermiSolver(MSONable):
                 ``annealing_temperature`` is not specified).
                 Defaults to 300 K.
             tolerance (float):
-                The convergence criterion for the target variable. The search
-                stops when the relative change in the target value is less than
-                this value. Defaults to ``0.01``.
+                The convergence criterion for the target variable: each search
+                branch stops when the `relative` change in the target value is
+                less than this tolerance on two consecutive zoom iterations,
+                and audit improvements within this (relative) value do not
+                trigger re-seeding. Defaults to ``0.01`` (i.e. 1%).
             n_points (int):
-                `Minimum` number of grid points to generate for each iteration
-                of the search; see ``scan_chemical_potential_grid`` docstring.
-                Large values are typically not required as the search will
-                iterate to convergence. Defaults to 30.
-            effective_dopant_concentration (Optional[float]):
+                `Minimum` number of grid points to generate for each zoom
+                iteration of each search branch (the first-pass grid density
+                is instead controlled by ``initial_grid_resolution``); see
+                ``scan_chemical_potential_grid`` docstring. Large values are
+                typically not required as each branch iterates to convergence.
+                Defaults to 30.
+            effective_dopant_concentration (float | None):
                 The fixed concentration (in cm^-3) of an arbitrary dopant or
                 impurity in the material. This value is included in the charge
                 neutrality condition to analyse the Fermi level and doping
@@ -7227,32 +7870,50 @@ class FermiSolver(MSONable):
                 ``q``, the input should be ``q * 'Dopant Concentration'``.
                 Defaults to ``None``, corresponding to no additional extrinsic
                 dopant.
+            delta_VBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the VBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the valence band)
+                while defect levels remain fixed. Can be a value or a function
+                of annealing temperature, e.g. ``lambda T: -2e-4*T``. Default
+                is ``0.0`` (no VBM shift).
+            delta_CBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the CBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the conduction
+                band) while defect levels remain fixed. Can be a value or a
+                function of annealing temperature, e.g. ``lambda T: -2e-4*T``.
+                Default is ``0.0`` (no CBM shift).
             delta_gap (float | Callable):
-                Change in band gap (in eV) of the host material at the
-                annealing temperature (e.g. due to thermal renormalisation),
-                relative to the original band gap of ``FermiSolver.bulk_dos``
-                (assumed to correspond to the quenched temperature). If set,
-                applies a scissor correction to ``bulk_dos`` which
-                re-normalises the band gap symmetrically about the VBM and CBM
-                (i.e. assuming equal up/downshifts of the band-edges around
-                their original eigenvalues) while the defect levels remain
-                fixed. Can be a value (in eV), or a function with annealing
-                temperature as input; e.g. ``lambda T: -1e-6*500**2``.
-                Default is 0 (no gap shifting).
+                (Deprecated, to be removed in v4.1; use ``delta_VBM``/
+                ``delta_CBM`` instead.) Change in band gap (in eV) of the
+                host material at the annealing temperature, assuming symmetric
+                renormalisation about the VBM and CBM (i.e. assuming equal
+                up/downshifts of the band-edges around their original
+                eigenvalues -> ``delta_VBM = -delta_gap/2``,
+                ``delta_CBM = +delta_gap/2``. Default is ``0.0`` (no shift).
+                ``delta_VBM`` and ``delta_CBM`` take priority over
+                ``delta_gap``.
             per_charge (bool):
                 Whether to break down the defect concentrations into individual
-                defect charge states (e.g. ``v_Cd_0``, ``v_Cd_-1``,
-                ``v_Cd_-2`` instead of ``v_Cd``). Default is ``True``.
+                defect charge states (e.g. ``v_Cd_0``, ``v_Cd_-1``, ``v_Cd_-2``
+                instead of ``v_Cd``). Default is ``True`` (and required if the
+                target is a charged defect species).
             per_site (bool):
                 Whether to also return the concentrations as per-site
                 concentrations in percent (i.e. concentration divided by
-                ``DefectEntry.bulk_site_concentration``). Not supported for the
+                |bulk_site_concentration|). Not supported for the
                 ``py-sc-fermi`` backend. Default is ``False``.
             return_annealing_values (bool):
                 If True, also returns the Fermi level, electron and hole
-                concentrations at the annealing temperatures. Only supported
-                with the ``doped`` backend. (default: ``False``)
-            fixed_defects (Optional[dict[str, float]]):
+                concentrations and defect concentrations at the annealing
+                temperature. The Fermi level is given with respect to
+                ``DefectThermodynamics.vbm`` (i.e. the quenched VBM, same
+                reference as the returned (quenched) Fermi level). Default is
+                ``False``.
+            fixed_defects (dict[str, float] | None):
                 A dictionary of defect concentrations to fix regardless of
                 chemical potentials / temperature / Fermi level, in the format:
                 ``{defect_name: concentration}``, where ``defect_name`` is the
@@ -7262,7 +7923,7 @@ class FermiSolver(MSONable):
                 for the specified charge state. Concentrations should be given
                 in cm^-3. This can be used to simulate the effect of a fixed
                 impurity concentration. Defaults to ``None``.
-            free_defects (Optional[list[str]]):
+            free_defects (list[str] | None):
                 A list of defects (without charge states) to be excluded from
                 high-temperature concentration fixing. Useful for highly mobile
                 defects that are not expected to be "frozen-in" upon quenching.
@@ -7273,8 +7934,8 @@ class FermiSolver(MSONable):
             fixed_elements (dict):
                 A dictionary of chemical potentials to fix (in the format:
                 ``{column_name: value}``; e.g. ``{"Li": -2}``). See
-                :meth:`~doped.chemical_potentials.ChemicalPotentialGrid.get_constrained_grid`.
-                Only possible with >=4D chemical spaces.
+                |get_constrained_grid|. Only possible with >=3D (i.e. ternary
+                or higher) chemical spaces.
             fix_charge_states (bool):
                 Whether to fix the concentrations of individual defect charge
                 states (``True``) or allow charge states to vary while keeping
@@ -7303,16 +7964,66 @@ class FermiSolver(MSONable):
                 determine which defects will compete for the same sites) in the
                 output ``DataFrame``.
             cartesian (bool):
-                Whether to generate the search grid (over chemical potentials)
-                in Cartesian (energy) coordinates. If ``False`` (default), the
-                grid is generated in barycentric coordinates, which is far more
-                efficient, but means that the grid is evenly spaced in
-                barycentric ('relative') coordinates, and not necessarily in
-                Cartesian coordinates. Cartesian grid spacing is always used
-                for 1D chemical potential spaces.
+                Whether to generate the search grids (over chemical potentials)
+                purely in Cartesian (energy) coordinates. If ``False``
+                (default), grids are generated in barycentric (relative)
+                coordinates -- guaranteeing dense sampling of the stability
+                region boundaries (simplex edges/faces, where optima typically
+                lie) -- with any first-pass refinement below the kT-based
+                smoothness scale added as a uniform Cartesian overlay mesh.
+                ``True`` uses uniform Cartesian meshes throughout; cheapest,
+                but boundaries/slivers in chemical potential space are then
+                only sampled where mesh lines happen to cross them (vertices
+                (limits) are always included in either case). Has no effect for
+                1D (binary system) chemical potential spaces, where grids are
+                uniformly spaced along the line in either case.
+            max_beam_width (int | None):
+                Maximum number of independent zoom search branches, each seeded
+                from a distinct spatially-separated local optimum of the
+                first-pass scan (``1`` corresponds to single-branch (greedy)
+                search). Only as many branches as the sampled landscape has
+                distinct local optima are used -- typically one or two
+                branches, as most chemical potential landscapes are unimodal,
+                in which case ``max_beam_width`` has no effect on cost. Default
+                is ``None`` -- per-``mode`` default: 5 (robust) / 1 (fast).
+            initial_grid_resolution (float | None):
+                Target grid spacing (in eV of chemical potential) of the
+                first-pass scan. In the default ``"robust"`` mode, ``None``
+                uses the landscape smoothness scale ``kB * T_search`` described
+                above, opportunistically refined toward the
+                ``kB * min(protocol temperatures)`` floor (i.e. only for
+                frozen-totals anneal+quench, where the two differ) while the
+                grid size is within 25% of ``max_initial_points``; in
+                ``"fast"`` mode, ``None`` gives ``np.inf``, skipping the dense
+                first pass (which is then just an ``n_points`` grid).
+            max_initial_points (int):
+                Hard cap on the number of first-pass grid points; if the grid
+                implied by the (requested or default) resolution exceeds this,
+                the resolution is clamped, with a warning (for hybrid first
+                passes -- see ``cartesian`` -- the barycentric lattice is
+                capped at half this budget, leaving the rest for the Cartesian
+                overlay). Mostly only relevant for high-dimensional chemical
+                spaces. For 1D (binary system) line searches, the first pass
+                is capped at ``min(1000, max_initial_points)`` points. Default
+                is 100,000.
+            n_audit_points (int | None):
+                Number of uniform random points over the full stability region
+                evaluated after all search branches converge, to audit for
+                missed basins (re-seeding a new search branch if a
+                significantly better point is found). ``0`` disables the audit.
+                Default is ``None`` -- per-``mode`` default: 200 (robust) /
+                0 (fast).
+            polish (bool | None):
+                Whether to run a final local (Nelder-Mead) refinement from each
+                converged branch optimum, refining the returned optimum to
+                solver precision. Recommended, as the relative-change stopping
+                rule alone can leave a few-percent error in the optimised
+                target value in gradual basins, and on many-vertex stability
+                regions. Default is ``None`` -- per-``mode`` default: ``True``
+                (robust) / ``False`` (fast).
             **kwargs:
                 Additional keyword arguments to pass to ``scissor_dos`` (if
-                ``delta_gap`` is not 0).
+                ``delta_VBM``, ``delta_CBM`` or ``delta_gap`` are not 0).
 
         Returns:
             pd.DataFrame:
@@ -7322,33 +8033,31 @@ class FermiSolver(MSONable):
 
         Raises:
             ValueError:
-                If neither ``chempots`` nor ``self.chempots`` is provided, or
-                if ``min_or_max`` is not ``"minimise"/"min"`` or
-                ``"maximise"/"max"``.
+                If neither ``chempots`` nor ``self.chempots`` is provided, if
+                ``min_or_max`` is not ``"minimise"/"min"`` or
+                ``"maximise"/"max"``, if ``mode`` is not a recognised preset
+                name, or if no finite ``target`` value is obtained at any
+                sampled chemical potential point.
         """
         self._check_temperature_settings(annealing_temperature, temperature, quenched_temperature)
-        # Determine the dimensionality of the chemical potential space, and call appropriate method
+        if min_or_max.lower()[:3] not in {"min", "max"}:
+            raise ValueError(
+                f"Unrecognised optimise `min_or_max` ('{min_or_max}')! Must be 'minimise'/'min' or "
+                f"'maximise'/'max'."
+            )
+        min_or_max = min_or_max.lower()[:3]  # normalise, for the ``"min" in min_or_max`` checks below
         chempots, el_refs = self._parse_and_check_grid_like_chempots(chempots)
         # TODO: Add option of just specifying an element, to min/max its summed defect concentrations
-        # TODO: Test setting target to a defect species (with charge)
-        # TODO: Low-priority; support fixed_elements for 3D chempot spaces?
+        if not per_charge and target in self.defect_thermodynamics.defect_entries:
+            per_charge = True  # charged species target (e.g. "v_Cd_-2"); requires per-charge solve output
 
-        if len(el_refs) == 2:
-            optimise_func = self._optimise_line
-        else:
-            optimise_func = self._optimise_grid
-            kwargs.update({"cartesian": cartesian, "fixed_elements": fixed_elements})
-
-        return optimise_func(
-            target=target,
-            min_or_max=min_or_max,
-            chempots=chempots,
+        solve_kwargs = dict(  # per-point Fermi-solve settings, passed through to ``self._solve``:
             annealing_temperature=annealing_temperature,
             quenched_temperature=quenched_temperature,
             temperature=temperature,
-            tolerance=tolerance,
-            n_points=n_points,
             effective_dopant_concentration=effective_dopant_concentration,
+            delta_VBM=delta_VBM,
+            delta_CBM=delta_CBM,
             delta_gap=delta_gap,
             per_charge=per_charge,
             per_site=per_site,
@@ -7357,267 +8066,178 @@ class FermiSolver(MSONable):
             free_defects=free_defects,
             fix_charge_states=fix_charge_states,
             site_competition=site_competition,
+            verbose=kwargs.pop("verbose", False),  # scissor_dos verbosity; separate to search info
             **kwargs,
         )
-
-    def _optimise_line(
-        self,
-        target: str,
-        min_or_max: str = "max",
-        chempots: dict | None = None,
-        annealing_temperature: float | None = None,
-        quenched_temperature: float = 300,
-        temperature: float = 300,
-        tolerance: float = 0.01,
-        n_points: int = 30,
-        effective_dopant_concentration: float | None = None,
-        delta_gap: float | Callable = 0.0,
-        per_charge: bool = True,
-        per_site: bool = False,
-        return_annealing_values: bool = False,
-        fixed_defects: dict[str, float] | None = None,
-        free_defects: list[str] | None = None,
-        fix_charge_states: bool = False,
-        site_competition: bool | str = True,
-        **kwargs,
-    ) -> pd.DataFrame:
-        r"""
-        ``optimise`` function for 1D chemical potential spaces (i.e. binary
-        systems).
-
-        See the main ``optimise`` docstring for more details.
-        """
-        chempots, el_refs = self._parse_and_check_grid_like_chempots(chempots)
-
-        # Assuming 1D space, focus on one label and get the Rich/Poor limits:
-        unformatted_chempots_labels = list(el_refs.keys())
-        rich = self._get_single_chempot_dict(f"{unformatted_chempots_labels[0]}-rich")
-        poor = self._get_single_chempot_dict(f"{unformatted_chempots_labels[0]}-poor")
-        chempots_dict_list = get_interpolated_chempots(rich[0], poor[0], n_points)
-        delta_gap_verbose = kwargs.pop("verbose", False)  # don't interfere with other verbose option here
-
-        previous_value = None
-        while True:  # Calculate results based on the given temperature conditions
-            target_df, current_value, target_chempot, converged = self._scan_chempots_and_compare(
-                target=target,
-                min_or_max=min_or_max,
-                previous_value=previous_value,
-                tolerance=tolerance,
-                chempots=chempots_dict_list,
-                el_refs=el_refs,
-                annealing_temperature=annealing_temperature,
-                quenched_temperature=quenched_temperature,
-                temperature=temperature,
-                effective_dopant_concentration=effective_dopant_concentration,
-                delta_gap=delta_gap,
-                per_charge=per_charge,
-                per_site=per_site,
-                return_annealing_values=return_annealing_values,
-                fixed_defects=fixed_defects,
-                free_defects=free_defects,
-                fix_charge_states=fix_charge_states,
-                verbose=previous_value is None,  # first iteration, print info on target cols/rows
-                site_competition=site_competition,
-                delta_gap_verbose=delta_gap_verbose,
-                **kwargs,
+        presets: dict[str, dict[str, Any]] = {  # per-``mode`` search-setting defaults:
+            "robust": {  # full multi-stage global search (see docstring)
+                "max_beam_width": 5,
+                "initial_grid_resolution": None,  # -> landscape smoothness scale (kB * T_search)
+                "n_audit_points": 200,
+                "polish": True,
+            },
+            "fast": {  # ~legacy greedy single-branch search behaviour & cost (retaining the
+                "max_beam_width": 1,  # two-consecutive-iteration convergence rule)
+                "initial_grid_resolution": np.inf,
+                "n_audit_points": 0,
+                "polish": False,
+            },
+        }
+        preset = presets.get(mode)
+        if preset is None:
+            raise ValueError(
+                f"Unrecognised optimise `mode` ('{mode}')! Must be 'robust' (default) or 'fast'."
             )
-            if converged:
-                break
+        search_kwargs: dict[str, Any] = {  # search settings, passed to ``_beam_zoom_search`` below;
+            "tolerance": tolerance,  # explicitly-set values take precedence over the ``mode`` preset:
+            "n_points": n_points,
+            **{
+                key: preset[key] if user_value is None else user_value
+                for key, user_value in {
+                    "max_beam_width": max_beam_width,
+                    "initial_grid_resolution": initial_grid_resolution,
+                    "n_audit_points": n_audit_points,
+                    "polish": polish,
+                }.items()
+            },
+        }
 
-            previous_value = current_value  # otherwise update
-
-            # get midpoints of chempots_dict_list and target_chempot, and use these:
-            midpoint_chempots = [
-                {
-                    k.split("_")[1].split()[0]: (chempot_dict[k.split("_")[1].split()[0]] + v) / 2
-                    for k, v in target_chempot.iloc[0].items()
-                }
-                for chempot_dict in [chempots_dict_list[0], chempots_dict_list[-1]]
-            ]
-            # Note that this is a 'safe' option for zooming in the search grid. If it was a linear
-            # function, then we could just take the closest vertices around ``target_chempot`` and use
-            # these, but we know that chempots & temperature & other constraints -> defect concentrations
-            # can be highly non-linear (e.g. CdTe concentrations in SK thesis, 10.1016/j.joule.2024.05.004,
-            # 10.1002/smll.202102429, 10.1021/acsenergylett.4c02722), so best to use this safe (but slower)
-            # approach to ensure we don't miss the true minimum/maximum. Same in both min_max functions.
-            chempots_dict_list = get_interpolated_chempots(
-                chempot_start=midpoint_chempots[0],
-                chempot_end=midpoint_chempots[1],
-                n_points=n_points,
-            )
-
-        return target_df
-
-    def _scan_chempots_and_compare(
-        self,
-        target: str,
-        min_or_max: str,
-        previous_value: float | None = None,
-        tolerance: float = 0.01,
-        chempots: list[dict[str, float]] | dict[str, dict] | None = None,
-        el_refs: dict[str, float] | None = None,
-        annealing_temperature: float | None = None,
-        quenched_temperature: float = 300,
-        temperature: float = 300,
-        effective_dopant_concentration: float | None = None,
-        delta_gap: float | Callable = 0.0,
-        per_charge: bool = True,
-        per_site: bool = False,
-        return_annealing_values: bool = False,
-        fixed_defects: dict[str, float] | None = None,
-        free_defects: list[str] | None = None,
-        fix_charge_states: bool = False,
-        verbose: bool = False,
-        site_competition: bool | str = True,
-        **kwargs,
-    ):
-        """
-        Convenience method for use in the ``_optimise_...`` methods, which
-        scans over a set of chemical potentials and compares the target value
-        to a previous value, returning the new target dataframe, value and
-        corresponding chemical potentials.
-
-        Unique Args:
-            previous_value (float):
-                The previous value of the target variable.
-            verbose (bool):
-                Whether to print information on identified target
-                rows/columns.
-            **kwargs:
-                All other arguments are the same as for the ``optimise``
-                method, see its docstring for more details.
-
-        Returns:
-            target_df (pd.DataFrame):
-                A ``DataFrame`` containing the current results of the
-                optimisation, including the optimal chemical potentials and
-                corresponding values of the target variable.
-            current_value (float):
-                The current (updated) value of the target variable.
-            target_chempot (pd.DataFrame):
-                The chemical potentials corresponding to the current value.
-            converged (bool):
-                Whether the search has converged to within ``tolerance``.
-        """
-        if "delta_gap_verbose" in kwargs:
-            kwargs["verbose"] = kwargs.pop("delta_gap_verbose")
-        results_df = self.scan_chempots(
-            chempots=chempots,
-            el_refs=el_refs,
-            annealing_temperature=annealing_temperature,
-            quenched_temperature=quenched_temperature,
-            temperature=temperature,
-            effective_dopant_concentration=effective_dopant_concentration,
-            delta_gap=delta_gap,
-            per_charge=per_charge,
-            per_site=per_site,
-            return_annealing_values=return_annealing_values,
-            fixed_defects=fixed_defects,
-            free_defects=free_defects,
-            fix_charge_states=fix_charge_states,
-            site_competition=site_competition,
-            **kwargs,
-        )
-
-        target_df, current_value, target_chempot = _get_min_max_target_values(
-            results_df, target, min_or_max, verbose=verbose
-        )
-        converged = (  # Check if the change in the target value is less than the tolerance
-            previous_value is not None
-            and (
-                current_value == previous_value
-                or abs((current_value - previous_value) / (previous_value or current_value)) < tolerance
-            )
-        )  # divide by (previous_value or current_value) to avoid division by zero
-
-        return target_df, current_value, target_chempot, converged
-
-    def _optimise_grid(
-        self,
-        target: str,
-        min_or_max: str = "max",
-        chempots: dict | None = None,
-        annealing_temperature: float | None = None,
-        quenched_temperature: float = 300,
-        temperature: float = 300,
-        tolerance: float = 0.01,
-        n_points: int = 30,
-        effective_dopant_concentration: float | None = None,
-        delta_gap: float | Callable = 0.0,
-        per_charge: bool = True,
-        per_site: bool = False,
-        return_annealing_values: bool = False,
-        fixed_defects: dict[str, float] | None = None,
-        free_defects: list[str] | None = None,
-        fix_charge_states: bool = False,
-        site_competition: bool | str = True,
-        cartesian: bool = False,
-        fixed_elements: dict[str, float] | None = None,
-        **kwargs,
-    ) -> pd.DataFrame:
-        r"""
-        ``optimise`` function for >=2D chemical potential spaces (i.e.
-        elementary/non-binary systems).
-
-        See the main ``optimise`` docstring for more details.
-        """
-        chempots, el_refs = self._parse_and_check_grid_like_chempots(chempots)
+        # prepare search grid:
         chempots_grid = ChemicalPotentialGrid(chempots)
-        delta_gap_verbose = kwargs.pop("verbose", False)  # don't interfere with other verbose option here
+        columns = list(chempots_grid.vertices.columns)
+        elements = [col.split("_")[1].split()[0] for col in columns]  # "μ_X (eV)" -> "X"
 
-        previous_value = None
-        while True:
-            chempots_dict_list = [
-                {k.split("_")[1].split()[0]: v for k, v in chempot_series.to_dict().items()}
-                for _idx, chempot_series in chempots_grid.get_grid(
-                    n_points=n_points,
-                    cartesian=cartesian,
-                    fixed_elements=fixed_elements,
-                    decimal_places=6,
-                ).iterrows()
-            ]
-            target_df, current_value, target_chempot, converged = self._scan_chempots_and_compare(
-                target=target,
-                min_or_max=min_or_max,
-                previous_value=previous_value,
-                tolerance=tolerance,
-                chempots=chempots_dict_list,
-                el_refs=el_refs,
+        def single_chempot_dict_from_points(point: np.ndarray) -> dict[str, float]:
+            return dict(zip(elements, point, strict=True))
+
+        vertices = chempots_grid.vertices.to_numpy()
+        polytope_rows = vertices
+        if fixed_elements:  # vertices of the constrained sub-polytope (``n_points=1`` gives just the...
+            polytope_rows = chempots_grid.get_grid(  # ...corners), for audit sampling/polish feasibility:
+                n_points=1, fixed_elements=fixed_elements, decimal_places=6
+            )[columns].to_numpy()
+        search_dimension = max(len(_independent_columns(polytope_rows)), 1)
+        grid_max_points = (
+            min(1000, max_initial_points) if search_dimension == 1 else max_initial_points
+        )  # 1D line searches gain nothing beyond ~1000 points
+
+        smoothness_scale = _landscape_smoothness_scale(  # kT-based guarantee resolution; grids finer...
+            temperature,  # ...than this are built as a hybrid of a barycentric "guarantee" lattice at...
+            annealing_temperature,  # ...this scale plus a uniform cartesian overlay at the finer...
+            quenched_temperature,  # ...(opportunistically-refined) resolution -- see ``make_grid`` below
+            free_defects,
+        )
+
+        # define the required ``make_grid`` function for the beam search:
+        def make_grid(
+            verts: np.ndarray, n_points: int = n_points, resolution: float | None = None
+        ) -> np.ndarray:
+            grid = ChemicalPotentialGrid.from_dataframe(pd.DataFrame(verts, columns=columns))
+            grid_kwargs: dict[str, Any] = {
+                "fixed_elements": fixed_elements,
+                "decimal_places": 6,
+            }
+            # for sub-smoothness-scale resolutions (the opportunistic first-pass refinement toward the
+            # min-protocol-temperature floor, or an explicit finer ``initial_grid_resolution``), build a
+            # hybrid grid: the barycentric lattice -- which guarantees <= resolution spacing on every hull
+            # simplex edge/face (where optima typically lie), but heavily oversamples small simplices of
+            # many-vertex hulls (density is set by the global hull diameter) -- is kept at the kT-based
+            # smoothness scale, and the extra refinement uses a uniform Cartesian overlay mesh, whose cost
+            # scales ideally with resolution. Skipped for 1D chemical potential spaces (uniform regardless)
+            hybrid = (
+                not cartesian  # not already Cartesian
+                and search_dimension > 1  # not 1D
+                and resolution is not None  # resolution set
+                and np.isfinite(resolution)
+                and resolution < smoothness_scale  # resolution below smoothness scale
+            )
+            base_max_points = max(grid_max_points // 2, 1) if hybrid else grid_max_points
+            grid_df = grid.get_grid(
+                n_points=n_points,
+                resolution=smoothness_scale if hybrid else resolution,  # if not hybrid, use ``resolution``
+                cartesian=cartesian,
+                max_points=base_max_points,
+                **grid_kwargs,
+            )
+            remaining_budget = grid_max_points - len(grid_df)  # the overlay gets remaining points budget
+            if hybrid and remaining_budget > 0:  # -> combined first pass <=``max_initial_points``
+                try:
+                    overlay_df = grid.get_grid(
+                        resolution=resolution,
+                        cartesian=True,  # Cartesian overlay grid
+                        max_points=remaining_budget,
+                        **grid_kwargs,
+                    )
+                    grid_df = pd.concat([grid_df, overlay_df], ignore_index=True)
+                except ValueError as exc:  # very narrow regions can have no in-hull Cartesian points...
+                    if "No points found inside convex hull" not in str(exc):
+                        raise
+
+                    grid_df = grid.get_grid(  # ...(e.g. all spans < resolution); fall back to a plain...
+                        n_points=n_points,  # ...barycentric grid at the requested resolution
+                        resolution=resolution,
+                        cartesian=False,
+                        max_points=grid_max_points,
+                        **grid_kwargs,
+                    )
+            return grid_df[columns].to_numpy()
+
+        if search_kwargs["initial_grid_resolution"] is None:  # default first-pass grid resolution;
+            search_kwargs["initial_grid_resolution"] = _default_grid_resolution(  # smoothness scale; ...
+                make_grid,  # ...opportunistically refined toward the min-protocol-temperature floor...
+                vertices,  # ...within a soft budget of 25% of the points cap
+                smoothness_scale=smoothness_scale,
+                temperature=temperature,
                 annealing_temperature=annealing_temperature,
                 quenched_temperature=quenched_temperature,
-                temperature=temperature,
-                effective_dopant_concentration=effective_dopant_concentration,
-                delta_gap=delta_gap,
-                per_charge=per_charge,
-                per_site=per_site,
-                return_annealing_values=return_annealing_values,
-                fixed_defects=fixed_defects,
-                free_defects=free_defects,
-                fix_charge_states=fix_charge_states,
-                verbose=previous_value is None,  # first iteration, print info on target cols/rows
-                site_competition=site_competition,
-                delta_gap_verbose=delta_gap_verbose,
-                **kwargs,
+                max_initial_points=grid_max_points,
             )
-            if converged:
-                break
 
-            previous_value = current_value  # otherwise update
+        sign = -1 if min_or_max == "min" else 1  # ``_beam_zoom_search`` maximises; negate to minimise
+        cache: dict[tuple, float] = {}  # cache solved chempot points (keyed on rounded coordinates),...
+        target_names: list[str] | None = None  # ...so overlapping search branch domains don't re-solve
+        column = False
 
-            new_vertices_df = (
-                chempots_grid.vertices + target_chempot.iloc[0]
-            ) / 2  # 1 row - target_chempot
-            # Note that this is a 'safe' option for zooming in the search grid. If it was a linear
-            # function, then we could just take the closest vertices around ``target_chempot`` and use
-            # these, but we know that chempots & temperature & other constraints -> defect concentrations
-            # can be highly non-linear (e.g. CdTe concentrations in SK thesis, 10.1016/j.joule.2024.05.004,
-            # 10.1002/smll.202102429, 10.1021/acsenergylett.4c02722), so best to use this safe (but slower)
-            # approach to ensure we don't miss the true minimum/maximum. Same in both min_max functions.
+        def evaluate(points: np.ndarray) -> np.ndarray:
+            nonlocal target_names, column
+            points = np.asarray(points, dtype=float)
+            keys = list(map(tuple, np.round(points, 6)))
+            uncached: dict[tuple, int] = {}  # first-occurrence row index of each uncached point
+            for i, key in enumerate(keys):
+                if key not in cache and key not in uncached:
+                    uncached[key] = i
 
-            # Generate a new grid around target_chempot which doesn't go outside the starting grid bounds:
-            chempots_grid = ChemicalPotentialGrid(new_vertices_df.to_dict("index"))
+            for key, i in tqdm(uncached.items(), disable=len(uncached) < 10):
+                results_df = self._solve(
+                    single_chempot_dict=single_chempot_dict_from_points(points[i]),
+                    el_refs=el_refs,
+                    **solve_kwargs,
+                )
+                if target_names is None:  # resolve and validate the target once, from the first solve
+                    target_names, column = _resolve_target_names(results_df, target, min_or_max, True)
+                    if column and results_df[target_names[0]].unique().size > 1:  # NaN-safe constancy
+                        raise ValueError(
+                            f"Target column '{target_names[0]}' varies between the defect rows of a "
+                            f"single solve, so is not a valid `optimise` target; specify a defect "
+                            f"name (or name substring) instead!"
+                        )
+                cache[key] = sign * _extract_target_value(results_df, target_names, column)
 
-        return target_df
+            return np.array([cache[key] for key in keys])
+
+        result = _beam_zoom_search(
+            evaluate, vertices, make_grid=make_grid, polytope_rows=polytope_rows, **search_kwargs
+        )
+        if not np.isfinite(result.value):  # no sampled point gave a finite target value (e.g. all-NaN)
+            raise ValueError(
+                f"No finite '{target}' value was obtained at any of the {len(cache)} sampled chemical "
+                f"potential points, so the search could not be performed!"
+            )
+        return self._solve(  # full solve output (concentrations, Fermi level, chempots...) at the optimum
+            single_chempot_dict=single_chempot_dict_from_points(result.point),
+            el_refs=el_refs,
+            **solve_kwargs,
+        )
 
     def _generate_dopant_for_py_sc_fermi(self, effective_dopant_concentration: float) -> "DefectSpecies":
         """
@@ -7652,12 +8272,11 @@ class FermiSolver(MSONable):
                 If ``effective_dopant_concentration`` is zero or if there is an
                 issue with generating the dopant.
         """
-        self._check_required_backend_and_error("py-sc-fermi")
         assert self._DefectChargeState
         assert self._DefectSpecies
         dopant = self._DefectChargeState(
             charge=np.sign(effective_dopant_concentration),
-            fixed_concentration=abs(effective_dopant_concentration) / 1e24 * self.volume,
+            fixed_concentration=abs(effective_dopant_concentration) * self.volume / 1e24,  # cm^-3 -> /cell
             degeneracy=1,
         )
         return self._DefectSpecies(
@@ -7669,7 +8288,6 @@ class FermiSolver(MSONable):
         single_chempot_dict: dict[str, float],
         el_refs: dict[str, float] | None = None,
         temperature: float = 300,
-        delta_gap: float = 0.0,
         effective_dopant_concentration: float | None = None,
         fixed_defects: dict[str, float] | None = None,
     ) -> "DefectSystem":
@@ -7705,12 +8323,7 @@ class FermiSolver(MSONable):
             temperature (float):
                 The temperature in Kelvin at which to perform the calculations.
                 Defaults to 300 K.
-            delta_gap (float):
-                Change in band gap (in eV) of the host material. If set,
-                applies re-normalises the VBM eigenvalue used in generating
-                the ``py-sc-fermi`` ``DefectSpecies`` appropriately.
-                Default is 0 (no gap shifting).
-            effective_dopant_concentration (Optional[float]):
+            effective_dopant_concentration (float | None):
                 The fixed concentration (in cm^-3) of an arbitrary dopant or
                 impurity in the material. This value is included in the charge
                 neutrality condition to analyse the Fermi level and doping
@@ -7720,7 +8333,7 @@ class FermiSolver(MSONable):
                 ``q``, the input should be ``q * 'Dopant Concentration'``.
                 Defaults to ``None``, corresponding to no additional extrinsic
                 dopant.
-            fixed_defects (Optional[dict[str, float]]):
+            fixed_defects (dict[str, float] | None):
                 A dictionary of defect concentrations to fix regardless of
                 chemical potentials / temperature / Fermi level, in the format:
                 ``{defect_name: concentration}``, where ``defect_name`` is the
@@ -7738,47 +8351,65 @@ class FermiSolver(MSONable):
                 degeneracies, as well as the density of states (DOS), volume,
                 and temperature of the system.
         """
-        self._check_required_backend_and_error("py-sc-fermi")
         assert self._DefectSpecies
         assert self._DefectSystem
         single_chempot_dict, el_refs = self.defect_thermodynamics._get_chempots(
             single_chempot_dict, el_refs
         )  # returns self.defect_thermodynamics.chempots/self.defect_thermodynamics.el_refs if None
-        dft_chempots = _get_dft_chempots(single_chempot_dict, el_refs)
+        abs_chempots = _get_abs_chempots(single_chempot_dict, el_refs)
 
         defect_species = []  # dicts of: {"charge_states": {...}, "nsites": X, "name": label}
         for label, entry_list in self.defect_thermodynamics.all_entries.items():
-            # py-sc-fermi doesn't allow degeneracies < 1, so we set the defect multiplicity to be either
-            # the minimum multiplicity of entries in the group, or the minimum multiplicity-degeneracy
-            # product (if lower), to ensure the degeneracy used for py-sc-fermi DefectSpecies is >=1
-            min_degeneracy_multiplicity_factor = min(
+            # here we use site concentration (multiplicity/volume) rather than raw multiplicity throughout,
+            # so that the logic is supercell-size-invariant and correctly handles cases where different
+            # charge states of the same defect are computed in different-sized supercells.
+            # py-sc-fermi doesn't allow degeneracies < 1, so we set the reference site concentration to
+            # be either the minimum site concentration of entries in the group, or the minimum
+            # site-concentration-degeneracy product (if lower), to ensure degeneracy >= 1:
+            def _site_conc(entry):
+                return entry.defect.multiplicity / entry.defect.structure.volume
+
+            min_degeneracy_site_conc = min(
                 (np.prod(list(entry.degeneracy_factors.values())) if entry.degeneracy_factors else 1)
-                * entry.defect.multiplicity
+                * _site_conc(entry)
                 for entry in entry_list
             )
-            min_multiplicity = min(entry.defect.multiplicity for entry in entry_list)
-            reference_multiplicity = min(min_multiplicity, min_degeneracy_multiplicity_factor)
+            reference_site_conc = min(*(_site_conc(e) for e in entry_list), min_degeneracy_site_conc)
             defect_species_dict = {
                 "charge_states": {},
-                "nsites": reference_multiplicity / self.multiplicity_scaling,
+                "nsites": reference_site_conc * self.volume,  # sites per DOS cell
                 "name": label,
             }
+            charge_state_configs: dict[int, list[tuple[float, float]]] = {}  # {charge: [(E_f, g)]}
             for entry in entry_list:
                 formation_energy = self.defect_thermodynamics.get_formation_energy(
-                    entry, chempots=dft_chempots, fermi_level=-delta_gap / 2
+                    entry,
+                    chempots=abs_chempots,
+                    fermi_level=self.py_sc_fermi_dos.vbm - self.defect_thermodynamics.vbm,
                 )
                 degeneracy_factor = (
                     np.prod(list(entry.degeneracy_factors.values())) if entry.degeneracy_factors else 1
                 )
                 # py-sc-fermi assumes the same multiplicity (nsites) for all defect species / charge
-                # states of a given grouped defect, but this is not necessarily the case for
-                # interstitials (e.g. Te_i_Td_Te2.83_a), so we account for this in the degeneracy
-                # factors here:
-                degeneracy_factor *= entry.defect.multiplicity / reference_multiplicity
-                defect_species_dict["charge_states"][entry.charge_state] = {
-                    "charge": entry.charge_state,
-                    "energy": formation_energy,
-                    "degeneracy": degeneracy_factor,
+                # states of a given grouped defect, but this is not necessarily the case for interstitials
+                # (e.g. Te_i_Td_Te2.83_a), so we account for this in the degeneracy factors here (using
+                # site concentrations so this is also correct when different charge states use different
+                # supercell sizes)(TODO: Update with py-sc-fermi v3?)
+                degeneracy_factor *= _site_conc(entry) / reference_site_conc
+                charge_state_configs.setdefault(entry.charge_state, []).append(
+                    (formation_energy, degeneracy_factor)
+                )
+
+            # ``py-sc-fermi`` keys charge states by charge, so a grouped (``dist_tol``-amalgamated) defect
+            # with multiple configurations at the same charge can only be represented by one of them; take
+            # the lowest-energy (i.e. Boltzmann-dominant) configuration:
+            # TODO: Update with py-sc-fermi v3 -- no longer ignore metastable configurations
+            for charge, configs in charge_state_configs.items():
+                energy, degeneracy = min(configs, key=lambda config: config[0])
+                defect_species_dict["charge_states"][charge] = {
+                    "charge": charge,
+                    "energy": energy,
+                    "degeneracy": degeneracy,  # must be >=1 in py-sc-fermi
                 }
             defect_species.append(defect_species_dict)
 
@@ -7803,7 +8434,7 @@ class FermiSolver(MSONable):
         self,
         defect_system: "DefectSystem",
         fixed_defects: dict[str, float] | None = None,
-        fixed_concs: dict[str, float] | None = None,
+        total_conc_dict: dict[str, float] | None = None,
     ) -> None:
         """
         Utility method to fix the concentrations of defects specified by
@@ -7817,7 +8448,7 @@ class FermiSolver(MSONable):
                 ``py-sc-fermi`` ``DefectSystem`` for which to fix the
                 concentrations of defects (in ``defect_system.defect_species``)
                 according to the ``fixed_defects`` input.
-            fixed_defects (Optional[dict[str, float]]):
+            fixed_defects (dict[str, float] | None):
                 A dictionary of defect concentrations to fix regardless of
                 chemical potentials / temperature / Fermi level, in the format:
                 ``{defect_name: concentration}``, where ``defect_name`` is the
@@ -7827,37 +8458,38 @@ class FermiSolver(MSONable):
                 for the specified charge state. Concentrations should be given
                 in cm^-3. This can be used to simulate the effect of a fixed
                 impurity concentration. Defaults to ``None``.
-            fixed_concs (dict):
+            total_conc_dict (dict):
                 Dictionary of total concentrations of defects which, if
                 provided, will be compared to input concentration constraints
                 (``fixed_defects``) and a warning will be thrown if
-                ``fixed_concs[defect_name_without_charge]`` is larger than
-                ``fixed_defects[defect_name_with_charge]``.
+                ``fixed_defects[defect_name_with_charge]`` is larger than
+                ``total_conc_dict[defect_name_without_charge]``.
                 Default is ``None``.
         """
         if fixed_defects is None:
             return
 
-        for k, v in fixed_defects.items():
-            if k.split("_")[-1].strip("+-").isdigit():
-                defect_name_wout_charge, q_str = k.rsplit("_", 1)
-                q = int(q_str)
+        conc_factor = self.volume / 1e24  # cell density per cm^3; self.volume = defect_system.volume
+        for name, fixed_conc in fixed_defects.items():
+            if name.split("_")[-1].strip("+-").isdigit():
+                defect_name_wout_charge, q_str = name.rsplit("_", 1)
                 defect_system.defect_species_by_name(defect_name_wout_charge).charge_states[
-                    q
-                ].fix_concentration(v / 1e24 * self.volume)
+                    int(q_str)
+                ].fix_concentration(fixed_conc * conc_factor)
 
-                if fixed_concs and v > fixed_concs[defect_name_wout_charge] * 1.001:  # small noise tol
+                if total_conc_dict and fixed_conc > total_conc_dict[defect_name_wout_charge] * 1.001:
+                    # fixed concentration for a defect species is higher than total conc (w/ noise tol):
                     warnings.warn(
-                        f"Fixed concentration of {k} ({v}) is higher than the total concentration of "
-                        f"({fixed_concs[defect_name_wout_charge]}) at the annealing temperature. "
-                        f"Adjusting the total concentration of {defect_name_wout_charge} to {v}. Check "
-                        f"that this is the behaviour you expect."
+                        f"Fixed concentration of {name} ({fixed_conc}) is higher than the total "
+                        f"concentration of ({total_conc_dict[defect_name_wout_charge]}) at the annealing "
+                        f"temperature. Adjusting the total concentration of {defect_name_wout_charge} to "
+                        f"{fixed_conc}. Check that this is the behaviour you expect."
                     )
                     defect_system.defect_species_by_name(defect_name_wout_charge).fix_concentration(
-                        v / 1e24 * self.volume
+                        fixed_conc * conc_factor
                     )
             else:
-                defect_system.defect_species_by_name(k).fix_concentration(v / 1e24 * self.volume)
+                defect_system.defect_species_by_name(name).fix_concentration(fixed_conc * conc_factor)
 
     def _generate_annealed_defect_system(
         self,
@@ -7866,12 +8498,15 @@ class FermiSolver(MSONable):
         el_refs: dict[str, float] | None = None,
         quenched_temperature: float = 300,
         effective_dopant_concentration: float | None = None,
+        delta_VBM: float | Callable = 0.0,
+        delta_CBM: float | Callable = 0.0,
         delta_gap: float | Callable = 0.0,
         fixed_defects: dict[str, float] | None = None,
         free_defects: list[str] | None = None,
         fix_charge_states: bool = False,
+        return_annealing_values: bool = False,
         **kwargs,
-    ) -> "DefectSystem":
+    ) -> "DefectSystem | tuple[DefectSystem, float, float, float, dict, dict]":
         r"""
         Generate a ``py-sc-fermi`` ``DefectSystem`` object that has defect
         concentrations fixed to the values determined at a high temperature
@@ -7913,7 +8548,7 @@ class FermiSolver(MSONable):
             quenched_temperature (float):
                 The lower temperature (in Kelvin) to which the system is
                 quenched. Defaults to 300 K.
-            effective_dopant_concentration (Optional[float]):
+            effective_dopant_concentration (float | None):
                 The fixed concentration (in cm^-3) of an arbitrary dopant or
                 impurity in the material. This value is included in the charge
                 neutrality condition to analyse the Fermi level and doping
@@ -7923,19 +8558,33 @@ class FermiSolver(MSONable):
                 ``q``, the input should be ``q * 'Dopant Concentration'``.
                 Defaults to ``None``, corresponding to no additional extrinsic
                 dopant.
+            delta_VBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the VBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the valence band)
+                while defect levels remain fixed. Can be a value or a function
+                of annealing temperature, e.g. ``lambda T: -2e-4*T``. Default
+                is ``0.0`` (no VBM shift).
+            delta_CBM (float | Callable):
+                Rigid shift (in eV; positive = upshift) to apply to the CBM
+                position `at the annealing temperature`, e.g. to model
+                temperature-dependent band edges. If set, applies a scissor
+                correction to ``bulk_dos`` (rigidly shifting the conduction
+                band) while defect levels remain fixed. Can be a value or a
+                function of annealing temperature, e.g. ``lambda T: -2e-4*T``.
+                Default is ``0.0`` (no CBM shift).
             delta_gap (float | Callable):
-                Change in band gap (in eV) of the host material at the
-                annealing temperature (e.g. due to thermal renormalisation),
-                relative to the original band gap of ``FermiSolver.bulk_dos``
-                (assumed to correspond to the quenched temperature). If set,
-                applies a scissor correction to ``bulk_dos`` which
-                re-normalises the band gap symmetrically about the VBM and CBM
-                (i.e. assuming equal up/downshifts of the band-edges around
-                their original eigenvalues) while the defect levels remain
-                fixed. Can be a value (in eV), or a function with annealing
-                temperature as input; e.g. ``lambda T: -1e-6*500**2``.
-                Default is 0 (no gap shifting).
-            fixed_defects (Optional[dict[str, float]]):
+                (Deprecated, to be removed in v4.1; use ``delta_VBM``/
+                ``delta_CBM`` instead.) Change in band gap (in eV) of the
+                host material at the annealing temperature, assuming symmetric
+                renormalisation about the VBM and CBM (i.e. assuming equal
+                up/downshifts of the band-edges around their original
+                eigenvalues -> ``delta_VBM = -delta_gap/2``,
+                ``delta_CBM = +delta_gap/2``. Default is ``0.0`` (no shift).
+                ``delta_VBM`` and ``delta_CBM`` take priority over
+                ``delta_gap``.
+            fixed_defects (dict[str, float] | None):
                 A dictionary of defect concentrations to fix at the quenched
                 temperature regardless of chemical potentials / temperature /
                 Fermi level, in the format: ``{defect_name: concentration}``,
@@ -7946,7 +8595,7 @@ class FermiSolver(MSONable):
                 state. Concentrations should be given in cm^-3. This can be
                 used to simulate the effect of a fixed impurity concentration.
                 Defaults to ``None``.
-            free_defects (Optional[list[str]]):
+            free_defects (list[str] | None):
                 A list of defects (without charge states) to be excluded from
                 high-temperature concentration fixing. Useful for highly mobile
                 defects that are not expected to be "frozen-in" upon quenching.
@@ -7960,87 +8609,135 @@ class FermiSolver(MSONable):
                 total defect concentrations fixed (``False``).
                 Not expected to be physically sensible in most cases.
                 Defaults to ``False``.
+            return_annealing_values (bool):
+                If ``True``, also return the Fermi level, electron/hole
+                concentrations and per-defect (and per-charge) concentrations
+                at the annealing temperature. Default is ``False``.
             **kwargs:
                 Additional keyword arguments to pass to ``scissor_dos`` (if
-                ``delta_gap`` is not 0).
+                ``delta_VBM``, ``delta_CBM`` or ``delta_gap`` are not 0).
 
         Returns:
             DefectSystem:
                 A low-temperature defect system (``quenched_temperature``)
                 with defect concentrations fixed to high-temperature
                 (``annealing_temperature``) values.
+
+            If ``return_annealing_values=True``, instead returns the tuple::
+
+                (defect_system, annealing_fermi_level, annealing_e_conc,
+                annealing_h_conc, total_conc_dict,
+                annealing_per_charge_conc_dict)
+
+            where the annealing values are taken from the high-temperature
+            ``DefectSystem`` solution. ``total_conc_dict`` is a
+            ``{defect_name: total_concentration}`` dict and
+            ``annealing_per_charge_conc_dict`` is a
+            ``{defect_name: {charge: concentration}}`` dict.
         """
-        self._check_required_backend_and_error("py-sc-fermi")
         free_defects = free_defects or []
 
         orig_py_sc_fermi_dos = self.py_sc_fermi_dos
-        if delta_gap != 0.0:
+        if not all(i == 0 for i in [delta_VBM, delta_CBM, delta_gap]):
+            assert self.defect_thermodynamics.vbm is not None  # typing
+            assert self.defect_thermodynamics.band_gap is not None  # typing
+            # locate the CBM from the DOS itself so the bandgap matches the shifted-energy frame
+            # (``fdos.energies - thermo.vbm``); using ``thermo.band_gap`` would mislocate the CBM
+            # whenever the DOS VBM and the supercell VBM differ -- see py-sc-fermi DOS parsing in FS init
+            dos_cbm = self.defect_thermodynamics.bulk_dos.get_cbm_vbm(tol=1e-4, abs_tol=True)[0]
             delta_gap = delta_gap if not callable(delta_gap) else delta_gap(annealing_temperature)
-            assert self.defect_thermodynamics.vbm is not None
-            assert self.defect_thermodynamics.band_gap is not None
+            delta_VBM = (
+                delta_VBM if not callable(delta_VBM) else delta_VBM(annealing_temperature)
+            ) or -delta_gap / 2
+            delta_CBM = (
+                delta_CBM if not callable(delta_CBM) else delta_CBM(annealing_temperature)
+            ) or delta_gap / 2
+
             self.py_sc_fermi_dos = _get_py_sc_fermi_dos_from_fermi_dos(
                 scissor_dos(
-                    delta_gap,
-                    self.defect_thermodynamics.bulk_dos,
+                    dos=self.defect_thermodynamics.bulk_dos,
+                    delta_VBM=delta_VBM,
+                    delta_CBM=delta_CBM,
+                    delta_gap=delta_gap,
                     verbose=kwargs.get("verbose", False),
                     tol=kwargs.get("tol", 1e-8),
                 ),
-                vbm=self.defect_thermodynamics.vbm - delta_gap / 2,
-                bandgap=self.defect_thermodynamics.band_gap + delta_gap,
+                vbm=self.defect_thermodynamics.vbm + delta_VBM,
+                bandgap=dos_cbm - (self.defect_thermodynamics.vbm + delta_VBM) + delta_CBM,
             )
+        else:
+            delta_VBM = 0  # for tracking annealing VBM position
 
-        assert isinstance(delta_gap, float)  # typing
         defect_system = self._generate_defect_system(
             single_chempot_dict=single_chempot_dict,  # chempots handled in _generate_defect_system()
             el_refs=el_refs,
             temperature=annealing_temperature,
             effective_dopant_concentration=effective_dopant_concentration,
-            delta_gap=delta_gap,
-        )  # generated with delta_gap DOS
-        initial_conc_dict = defect_system.concentration_dict()  # concentrations at initial temperature
+        )  # generated with band-edge-shifted DOS
+        # TODO: Allow fixed_defects to be input as a negative value, to fix the concentration under all
+        # conditions (i.e. annealing (here) and quenched, rather than just quenched)
+        # self._fix_defect_concentrations(defect_system, fixed_defects, fixed_concs)  # for fixed_defects
+        # TODO: Handle case (here and in doped backend, when supported) where ``v_C`` is input to fix
+        # ``v_C`` and not ``v_Cd`` (require '$' in input?)
+        decomposed_conc_dict = defect_system.concentration_dict(decomposed=True)  # per-charge anneal vals
 
-        # Exclude the free_defects, carrier concentrations and Fermi level from fixing
-        all_free_defects = ["Dopant", "Fermi Energy", "n0", "p0", *free_defects]
+        # capture annealing Fermi level + electron/hole/per-defect concentrations before
+        # ``initial_conc_dict`` is mutated below or overwritten by the quenched solve:
+        annealing_e_conc = decomposed_conc_dict["n0"]
+        annealing_h_conc = decomposed_conc_dict["p0"]
+        # VBM is renormalised to 0 in py-sc-fermi, so we add the VBM shift to ensure it is relative to the
+        # original (quenched) VBM:
+        annealing_fermi_level = decomposed_conc_dict["Fermi Energy"] + delta_VBM
 
-        # Get the fixed concentrations of non-exceptional (not-free) defects
-        decomposed_conc_dict = defect_system.concentration_dict(decomposed=True)
-        additional_data = {}
-        for k, v in decomposed_conc_dict.items():
-            if not any(k.startswith(i) for i in all_free_defects):
-                for k1, v1 in v.items():
-                    additional_data[k + "_" + str(k1)] = v1
-        initial_conc_dict.update(additional_data)
-
-        fixed_concs = {
-            k: v
-            for k, v in initial_conc_dict.items()
-            if not any(k.startswith(i) for i in all_free_defects)
+        special_keys = ("Fermi Energy", "n0", "p0", "Dopant")
+        annealing_per_charge_conc_dict = {
+            k: dict(v) for k, v in decomposed_conc_dict.items() if k not in special_keys
+        }
+        total_conc_dict: dict[str, float] = {
+            k: sum(v.values()) for k, v in annealing_per_charge_conc_dict.items()
         }
 
-        if delta_gap != 0.0:  # regenerate defect system with VBM back to quenched temperature value
+        # Exclude the free_defects, carrier concentrations and Fermi level from fixing
+        all_free_defects = [*special_keys, *free_defects]
+
+        if not all(i == 0 for i in [delta_VBM, delta_CBM, delta_gap]):
+            # regenerate defect system with band edges back to quenched temperature values
             self.py_sc_fermi_dos = orig_py_sc_fermi_dos  # back to original DOS
             defect_system = self._generate_defect_system(
                 single_chempot_dict=single_chempot_dict,  # chempots handled in _generate_defect_system()
                 el_refs=el_refs,
                 temperature=annealing_temperature,
                 effective_dopant_concentration=effective_dopant_concentration,
-            )  # no delta gap
+            )  # no band-edge shifting
 
         # Apply the fixed annealing concentrations
+        conc_factor = self.volume / 1e24  # cell density per cm^3; self.volume = defect_system.volume
         for defect_species in defect_system.defect_species:
-            if fix_charge_states:
-                for k, v in defect_species.charge_states.items():
-                    key = f"{defect_species.name}_{int(k)}"
-                    if key in list(fixed_concs.keys()):
-                        v.fix_concentration(fixed_concs[key] / 1e24 * defect_system.volume)
+            if fix_charge_states:  # fix by charge state
+                for q, defect_charge_state in defect_species.charge_states.items():
+                    species_keys = [f"{defect_species.name}_{int(q)}", f"{defect_species.name}_{int(q):+}"]
+                    if not any(name.startswith(i) for name in species_keys for i in all_free_defects):
+                        defect_charge_state.fix_concentration(
+                            annealing_per_charge_conc_dict[defect_species.name][q] * conc_factor
+                        )
 
-            elif defect_species.name in fixed_concs and defect_species.name:
-                defect_species.fix_concentration(
-                    fixed_concs[defect_species.name] / 1e24 * defect_system.volume
-                )
+            elif not any(defect_species.name.startswith(i) for i in all_free_defects):  # fix total conc
+                defect_species.fix_concentration(total_conc_dict[defect_species.name] * conc_factor)
 
-        self._fix_defect_concentrations(defect_system, fixed_defects, fixed_concs)  # for fixed_defects
+        # Fix concentrations if ``fixed_defects`` supplied:
+        # ``total_conc_dict`` supplied to warn if ``|fixed_defect_species| > |fixed_total_conc|``
+        self._fix_defect_concentrations(defect_system, fixed_defects, total_conc_dict)
+
         defect_system.temperature = quenched_temperature
+        if return_annealing_values:
+            return (
+                defect_system,
+                annealing_fermi_level,
+                annealing_e_conc,
+                annealing_h_conc,
+                total_conc_dict,
+                annealing_per_charge_conc_dict,
+            )
         return defect_system
 
 
@@ -8054,6 +8751,20 @@ def get_interpolated_chempots(
 
     Here, these should be dictionaries of chemical potentials for `single`
     limits, in the format: ``{element symbol: chemical potential}``.
+
+    This can be combined with ``FermiSolver.scan_chempots`` to give a
+    path-ordered scan of defect/carrier concentrations along the line between
+    two chemical potential points (e.g. two chemical potential limits):
+
+    .. code-block:: python
+
+        chempots = solver.defect_thermodynamics.chempots
+        mu_start = chempots["limits_wrt_el_refs"][get_X_rich_poor_limit("Cd-rich")]
+        mu_end = chempots["limits_wrt_el_refs"][get_X_rich_poor_limit("Te-rich")]
+        mu_df = solver.scan_chempots(
+            get_interpolated_chempots(mu_start, mu_end, n_points=20),
+            annealing_temperature=1000,
+        )
 
     Args:
         chempot_start (dict):
@@ -8081,28 +8792,6 @@ def get_interpolated_chempots(
     ]
 
 
-def _get_label_and_charge(name: str) -> tuple[str, int]:
-    """
-    Extracts the label and charge from a defect name string.
-
-    Args:
-        name (str): Name of the defect.
-
-    Returns:
-        tuple: A tuple containing the label and charge.
-    """
-    last_underscore = name.rfind("_")
-    label = name[:last_underscore] if last_underscore != -1 else name
-    charge_str = name[last_underscore + 1 :] if last_underscore != -1 else None
-
-    charge = 0  # Initialize charge with a default value
-    if charge_str is not None:
-        with contextlib.suppress(ValueError):
-            charge = int(charge_str)
-
-    return label, charge
-
-
 def _get_py_sc_fermi_dos_from_fermi_dos(
     fermi_dos: FermiDos,
     vbm: float | None = None,
@@ -8120,14 +8809,14 @@ def _get_py_sc_fermi_dos_from_fermi_dos(
             ``DOS``.
         vbm (float):
             The valence band maximum (VBM) eigenvalue in eV. If not provided,
-            the VBM will be taken from the FermiDos object. When this function
-            is used internally in ``doped``, the ``DefectThermodynamics.vbm``
-            attribute is used.
+            the VBM will be taken from the ``FermiDos`` object. When this
+            function is used internally in ``doped``, the
+            ``DefectThermodynamics.vbm`` attribute is used.
         nelect (int):
             The total number of electrons in the system. If not provided, the
             number of electrons will be taken from the ``FermiDos`` object
-            (which usually takes this value from the ``vasprun.xml(.gz)`` when
-            parsing).
+            (which usually takes this value from the calculation output --
+            e.g. ``vasprun.xml(.gz)`` with VASP -- when parsing).
         bandgap (float):
             Band gap of the system in eV. If not provided, the band gap will be
             taken from the ``FermiDos`` object. When this function is used
@@ -8155,86 +8844,88 @@ def _get_py_sc_fermi_dos_from_fermi_dos(
         spin_pol = False
 
     if nelect is None:
-        # this requires the input dos to be a FermiDos. NELECT could be calculated alternatively
-        # by integrating the tdos of a ``pymatgen`` ``Dos`` object, but this isn't expected to be
-        # a common use case and using parsed NELECT from vasprun.xml(.gz) is more reliable
+        # this requires the input dos to be a FermiDos. The electron count could be calculated
+        # alternatively by integrating the tdos of a ``pymatgen`` ``Dos`` object, but this isn't expected
+        # to be a common use case and using the electron count parsed from the calculation output (e.g.
+        # ``NELECT`` from ``vasprun.xml(.gz)`` with ``VASP``) is more reliable/robust.
         nelect = fermi_dos.nelecs
     if bandgap is None:
         bandgap = fermi_dos.get_gap(tol=1e-4, abs_tol=True)
 
-    return DOS(dos=dos, edos=edos, nelect=nelect, bandgap=bandgap, spin_polarised=spin_pol)
+    py_sc_fermi_dos = DOS(dos=dos, edos=edos, nelect=nelect, bandgap=bandgap, spin_polarised=spin_pol)
+    py_sc_fermi_dos.vbm = vbm  # store absolute VBM eigenvalue for downstream use (e.g. when scissoring)
+    return py_sc_fermi_dos
 
 
-def _get_min_max_target_values(
-    results_df: pd.DataFrame, target: str, min_or_max: str, verbose: bool = False
-) -> tuple:
+def _get_defect_names(results_df: pd.DataFrame) -> pd.Index:
     """
-    Convenience function to get the minimum or maximum value(s) of a ``target``
-    column or row in a ``results_df`` DataFrame, and the corresponding chemical
-    potentials.
-
-    Mainly intended for internal ``doped`` usage in the ``FermiSolver``
-    ``optimise`` method.
-
-    Args:
-        results_df (pd.DataFrame):
-            ``DataFrame`` of defect concentrations, as output by the
-            ``FermiSolver`` ``scan_chempots`` /
-            ``scan_chemical_potential_grid`` methods (which corresponds to the
-            ``_(pseudo_)equilibrium_solve`` ``DataFrame`` outputs, appended
-            together for multiple chemical potentials).
-        target (str):
-            The target variable to minimise or maximise, e.g., "Electrons
-            (cm^-3)", "Te_i", "Fermi Level (eV wrt VBM)" etc. Valid ``target``
-            values are column names (or substrings), such as
-            "Electrons (cm^-3)", "Holes (cm^-3)", "Fermi Level (eV wrt VBM)",
-            "μ_X (eV)", etc., or defect names (without charge states), such as
-            "v_O", "Te_i", etc.
-            If a full defect name is given (e.g. ``Te_i_Td_Te2.83``) then the
-            concentration of that defect will be used as the target variable.
-            If a defect name substring is given instead (e.g. ``Te_i``), then
-            the target variable will be the summed concentration of all defects
-            with that substring in their name (e.g. ``Te_i_Td_Te2.83``,
-            ``Te_i_C3v`` etc).
-        min_or_max (str):
-            Whether to find the minimum or maximum value(s) of the target.
-            Should be either "min" or "max".
-        verbose (bool):
-            Whether to print information on identified target rows/columns.
-
-    Returns:
-        tuple:
-            A tuple containing the results ``DataFrame`` at the chemical
-            potentials which minimise/maximise the target property
-            (``target_df``), the minimised/maximised value of the target
-            property, and the corresponding chemical potentials -- in the given
-            chemical potential range.
+    Get the defect names from a concentrations ``DataFrame`` index, handling
+    MultiIndex (``per_charge=True`` gives ("Defect", "Charge") tuples).
     """
-
-    def min_or_max_func(x):
-        return x.min() if "min" in min_or_max else x.max()
-
-    chempots_labels = [col for col in results_df.columns if col.startswith("μ_")]
-
-    # handle MultiIndex (per_charge=True gives ("Defect", "Charge") tuples) -- extract defect names:
-    defect_names = (
+    return (
         results_df.index.get_level_values("Defect")
         if isinstance(results_df.index, pd.MultiIndex)
         else results_df.index
     )
 
-    # determine target; can be column, defect name, element (TODO), starting string of column name,
-    # starting string of defect name, column name subset or defect name subset, w/that preferential order:
 
+def _get_species_names_from_df(results_df: pd.DataFrame) -> pd.Index:
+    """
+    Get the charged defect species names (e.g. ``"v_Cd_-2"``; ``doped`` naming
+    format) from a ``per_charge=True`` (("Defect", "Charge") ``MultiIndex``)
+    concentrations ``DataFrame`` index; empty for per-defect (summed over
+    charge states) frames.
+    """
+    if not isinstance(results_df.index, pd.MultiIndex):
+        return pd.Index([])
+    defects = results_df.index.get_level_values("Defect")
+    charges = results_df.index.get_level_values("Charge")
+    return pd.Index(  # ``int(q)``: charge levels may be int (``_solve``) or str (concentration frames)
+        [f"{d}_{_signed_charge(int(q))}" for d, q in zip(defects, charges, strict=True)]
+    )
+
+
+def _target_rows_mask(results_df: pd.DataFrame, target_names: list[str]) -> np.ndarray:
+    """
+    Boolean mask of the ``results_df`` rows matching ``target_names`` (defect
+    names, or charged defect species names for ``per_charge=True`` frames).
+    """
+    mask = _get_defect_names(results_df).isin(target_names)
+    if isinstance(results_df.index, pd.MultiIndex):
+        mask |= _get_species_names_from_df(results_df).isin(target_names)
+    return mask
+
+
+def _resolve_target_names(
+    results_df: pd.DataFrame, target: str, min_or_max: str, verbose: bool = False
+) -> tuple[list[str], bool]:
+    """
+    Resolve the ``target`` of a ``FermiSolver.optimise`` search to the matching
+    column or defect name(s) in a ``results_df`` ``DataFrame`` (as output by
+    ``FermiSolver._solve`` / ``scan_chempots``), printing the identified
+    targets if ``verbose``.
+
+    The target can be a column name, defect name, charged defect species name,
+    starting string of a column name, starting string of a defect name, column
+    name subset or defect name subset, with that preferential order.
+
+    Returns:
+        tuple[list[str], bool]:
+            The matching target name(s), and whether the target is a column
+            (``True``) or defect name(s) (``False``).
+    """
+    defect_names = _get_defect_names(results_df)
+    species_names = _get_species_names_from_df(results_df)  # charged defect species
     target_names = (
         [col for col in results_df.columns if col == target]
         or [name for name in defect_names if name == target]
+        or [name for name in species_names if name == target]
         or [col for col in results_df.columns if col.lower().startswith(target.lower())]
         or [name for name in defect_names if name.lower().startswith(target.lower())]
         or [col for col in results_df.columns if target in col]
         or [name for name in defect_names if target in name]
     )
-    target_names = sorted(set(target_names), key=target_names.index)  # preserve order
+    target_names = list(dict.fromkeys(target_names))  # deduplicate, preserving order
 
     if not target_names:
         raise ValueError(
@@ -8242,7 +8933,7 @@ def _get_min_max_target_values(
             f"name/substring! See docstring for more info."
         )
 
-    column = next(iter(target_names)) in results_df.columns
+    column = target_names[0] in results_df.columns
 
     if verbose:
         print(
@@ -8250,39 +8941,28 @@ def _get_min_max_target_values(
             f"{'column' if column else 'defect(s)'}: {target_names}..."
         )
 
-    if column:
-        target_name = next(iter(target_names))
-        if len(target_names) > 1:  # can only match one column
-            warnings.warn(
-                f"Multiple columns with the name '{target}' found in the results DataFrame! "
-                f"Choosing the first match '{target_name}' as the target."
-            )
-        current_value = min_or_max_func(results_df[target_name])
-        target_df = results_df[results_df[target_name] == current_value]
-        target_chempot = target_df[chempots_labels]
+    if column and len(target_names) > 1:  # can only match one column (but multiple rows fine)
+        warnings.warn(
+            f"Multiple columns with the name '{target}' found in the results DataFrame! "
+            f"Choosing the first match '{target_names[0]}' as the target."
+        )
 
-    else:
-        # filter df for the chosen defect(s), handling both simple and MultiIndex (per_charge=True):
-        filtered_df = results_df[defect_names.isin(target_names)]
-        # TODO: When adding element option, will need to subtract for vacancies...
-
-        # group by chemical potentials, to sum values at the same chempots (e.g. for different defects /
-        # charge states); only sum the concentration column to avoid issues with non-numeric columns (e.g.
-        # "Charge State Population" strings):
-        summed_conc = filtered_df.groupby(chempots_labels)["Concentration (cm^-3)"].sum()
-        current_value = min_or_max_func(summed_conc)  # find the extremum
-        # get chempots which min/maximise the target:
-        target_chempot = summed_conc[summed_conc == current_value].index.to_frame()
-        # get all DataFrame rows which have the chempots matching the extremum row:
-        target_df = results_df[results_df[chempots_labels].eq(target_chempot.iloc[0]).all(axis=1)]
-
-    target_chempot = target_chempot.drop_duplicates(ignore_index=True)
-    return target_df, current_value, target_chempot
+    return target_names, column
 
 
-def _ensure_list(
-    var: float | range | list | np.ndarray | None = None,
-) -> list[float | int] | np.ndarray[float | int] | None:
-    if isinstance(var, range):
-        return list(var)
-    return [var] if isinstance(var, int | float) else var
+def _extract_target_value(results_df: pd.DataFrame, target_names: list[str], column: bool) -> float:
+    """
+    Extract the target value from a single-chemical-potential-point solve
+    ``DataFrame`` (as output by ``FermiSolver._solve``), given resolved
+    ``target_names`` and ``column`` from ``_resolve_target_names``.
+
+    The value of the target column (a per-solve quantity -- Fermi level,
+    carrier concentrations, chemical potentials... -- constant across the
+    defect/charge-state rows), or the summed concentration of the target
+    defect(s).
+    """
+    if column:  # per-solve quantity, constant across the defect rows (validated once in ``optimise``)
+        return float(results_df[target_names[0]].iloc[0])
+
+    matching = _target_rows_mask(results_df, target_names)
+    return float(results_df.loc[matching, "Concentration (cm^-3)"].sum(skipna=False))

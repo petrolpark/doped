@@ -6,43 +6,49 @@ import contextlib
 import math
 import os
 import warnings
+from bisect import insort
 from collections.abc import Iterable, Sequence
-from copy import deepcopy
-from functools import lru_cache
-from itertools import permutations, product
+from functools import lru_cache, partial
+from itertools import combinations, permutations
+from typing import Literal, NamedTuple, cast
 
 import numpy as np
 import pandas as pd
 import spglib
 from numpy.typing import ArrayLike
 from pymatgen.analysis.defects.core import DefectType
-from pymatgen.analysis.structure_matcher import (
-    ElementComparator,
-    StructureMatcher,
-    get_linear_assignment_solution,
-    pbc_shortest_vectors,
-)
 from pymatgen.core.operations import SymmOp
 from pymatgen.core.structure import Lattice
+from pymatgen.core.structure_matcher import ElementComparator
 from pymatgen.symmetry.analyzer import SymmetryUndeterminedError
+from pymatgen.symmetry.groups import PointGroup
 from pymatgen.transformations.standard_transformations import SupercellTransformation
-from pymatgen.util.coord import is_coord_subset_pbc
+from pymatgen.util.coord import lattice_points_in_supercell, pbc_diff
 from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.spatial import KDTree
 from scipy.spatial.distance import squareform
-from sympy import Eq, Expr, simplify, solve, symbols
+from sympy import Eq, Expr, simplify, solve
 from tqdm import tqdm
 
-from doped.core import Defect, DefectEntry
-from doped.utils.efficiency import PeriodicSite, SpacegroupAnalyzer, Structure
-from doped.utils.parsing import (
+from doped.core import (
+    Defect,
+    DefectEntry,
     _get_bulk_supercell,
     _get_defect_supercell,
     _get_defect_supercell_frac_coords,
-    _get_defect_supercell_site,
-    _get_unrelaxed_defect_structure,
-    _partial_defect_entry_from_structures,
-    get_site_mapping_indices,
+    template_defect_entry_from_structures,
 )
+from doped.utils.configurations import orient_s2_like_s1
+from doped.utils.efficiency import (
+    Element,
+    PeriodicSite,
+    SpacegroupAnalyzer,
+    Structure,
+    _structure_from_sites_and_coords,
+    _to_unit_cell,
+)
+from doped.utils.mappings import get_site_mappings
+from doped.utils.supercells import get_min_image_distance
 
 
 @lru_cache(maxsize=int(1e5))
@@ -57,36 +63,29 @@ def cached_simplify(eq):
 def cached_solve(equation, variable):
     """
     Cached solve function for ``sympy`` equations, for efficiency.
+
+    ``rational=False`` keeps float coefficients as floats, avoiding expensive
+    ``Float`` -> ``Rational`` conversions in ``sympy``; fine here as solutions
+    are only used numerically (with tolerance-based comparisons).
     """
-    return solve(equation, variable)
+    return solve(equation, variable, rational=False)
 
 
 def _set_spglib_warnings_error_handling_env_var():
     """
     Set the SPGLIB environment variable to use new error handling.
     """
-    os.environ["SPGLIB_OLD_ERROR_HANDLING"] = "False"  # can be removed with spglib >=2.8
+    # can be removed once spglib raises errors by default (announced for v2.8, but not yet in 2.8.0...)
+    os.environ["SPGLIB_OLD_ERROR_HANDLING"] = "False"
+    os.environ["SPGLIB_WARNING"] = "OFF"
 
 
-def _check_spglib_version():
-    """
-    Check the versions of spglib and its C libraries, and raise a warning if
-    the correct installation instructions have not been followed.
-    """
-    python_version = spglib.__version__
-    c_version = spglib.spg_get_version_full()
-
-    if python_version != c_version:
-        warnings.warn(  # think this issue is avoided with latest spglib versions, but not sure
-            f"Your spglib Python version (spglib.__version__ = {python_version}) does not match its C "
-            f"library version (spglib.spg_get_version_full() = {c_version}). This can lead to unnecessary "
-            f"spglib warning messages, but can be avoided by upgrading spglib with `pip install --upgrade "
-            f"spglib`."
-        )  # previously also had to do conda or special pip install settings, with spglib <2.5
-
-
-_check_spglib_version()
 _set_spglib_warnings_error_handling_env_var()
+# spglib failures raise ``SpglibError`` (rather than returning ``None``) with the error handling set above;
+# ``SpglibError`` added in spglib 2.7.0, can remove check once spglib (indirect) requirement is >= 2.7:
+_SPGLIB_ERRORS: tuple[type[Exception], ...] = (
+    (spglib.SpglibError,) if hasattr(spglib, "SpglibError") else ()
+)
 
 
 def _round_floats(obj, places: int = 5):
@@ -143,7 +142,7 @@ def _get_num_places_for_dist_precision(
     """
     Given a structure or lattice, get the number of decimal places that we need
     to keep / can round to for `fractional coordinates` (``frac_coords``), to
-    maintain a distance precision of ``dist_precision`` in Å.
+    maintain a distance precision of ``dist_precision`` in Å.
 
     Intended for use with the ``_round_floats()`` function, to achieve cleanly
     formatted structure outputs while ensuring no significant rounding errors
@@ -151,10 +150,10 @@ def _get_num_places_for_dist_precision(
     differences in fraction coordinates become significant).
 
     Args:
-        structure (Structure | Lattice):
+        structure (|Structure| | |Lattice|):
             The input structure or lattice.
         dist_precision (float):
-            The desired distance precision in Å (default: 0.001).
+            The desired distance precision in Å (default: 0.001).
 
     Returns:
         int:
@@ -180,7 +179,7 @@ def _round_struct_coords(structure: Structure, dist_precision: float = 0.001, to
         structure:
             The input structure.
         dist_precision:
-            The desired distance precision in Å (default: 0.001).
+            The desired distance precision in Å (default: 0.001).
         to_unit_cell:
             Whether to round the fractional coordinates to the unit cell
             (default: False).
@@ -222,12 +221,12 @@ def _frac_coords_sort_func(coords):
     coords_for_sorting = _vectorized_custom_round(
         np.mod(_vectorized_custom_round(coords), 1)
     )  # to unit cell
-    num_equals = sum(
-        np.isclose(coords_for_sorting[i], coords_for_sorting[j], atol=1e-3)
+    num_equals = sum(  # scalar comparisons, matching ``np.isclose(..., atol=1e-3)`` but avoiding overhead
+        abs(coords_for_sorting[i] - coords_for_sorting[j]) <= 1e-3
         for i in range(len(coords_for_sorting))
         for j in range(i + 1, len(coords_for_sorting))
     )
-    magnitude = _custom_round(np.linalg.norm(coords_for_sorting))
+    magnitude = _custom_round(np.linalg.norm(coords))
     return (-num_equals, magnitude, *np.abs(coords_for_sorting))
 
 
@@ -244,7 +243,7 @@ def get_sga(struct: Structure, symprec: float = 0.01) -> SpacegroupAnalyzer:
     ``os.environ["USE_MAGNETIC_SYMMETRY"] = "1"`` in Python).
 
     Args:
-        struct (Structure):
+        struct (|Structure|):
             The input structure.
         symprec (float):
             The symmetry precision to use (default: 0.01).
@@ -269,7 +268,7 @@ def get_sga_and_symprec(struct: Structure, symprec: float = 0.01) -> tuple[Space
     ``os.environ["USE_MAGNETIC_SYMMETRY"] = "1"`` in Python).
 
     Args:
-        struct (Structure):
+        struct (|Structure|):
             The input structure.
         symprec (float):
             The symmetry precision to use (default: 0.01).
@@ -302,20 +301,26 @@ def _cache_ready_get_sga(
 ) -> SpacegroupAnalyzer | tuple[SpacegroupAnalyzer, float]:
     """
     ``get_sga`` code, with hashable input arguments for caching (using
-    ``Structure`` hash function from ``doped.utils.efficiency``).
+    |Structure| hash function from ``doped.utils.efficiency``).
     """
     if not use_magnetic_symmetry:  # don't use magnetic symmetry by default
-        struct = deepcopy(struct)
+        struct = struct.copy()
         for site in struct:
             site.properties = {}
+            if any(getattr(sp, "spin", None) is not None for sp in site.species):
+                # spins live on the ``Species`` objects rather than in ``properties``, and otherwise still
+                # trigger magnetic symmetry analysis in ``SpacegroupAnalyzer`` (and split otherwise-
+                # equivalent sites by spin). Not ``Structure.remove_spin()``, which rebuilds every species
+                # as a ``Species`` -- converting ``Element``\s and breaking on ``DummySpecies`` ("X"):
+                spinless: dict = {}
+                for sp, occu in site.species.items():
+                    if getattr(sp, "spin", None) is not None:
+                        sp = type(sp)(sp.symbol, sp.oxi_state, spin=None)  # noqa: PLW2901
+                    spinless[sp] = spinless.get(sp, 0) + occu  # accumulate; spin variants can merge
+                site.species = spinless
 
     sga = None
     trial_symprecs = [symprec, 0.1, 0.001, 1, 0.0001]
-    spg_2pt7 = False
-    symm_error_types: tuple[type[Exception], ...] = (SymmetryUndeterminedError, ValueError)
-    with contextlib.suppress(AttributeError):  # introduced with spglib 2.7.0, can remove once spglib
-        symm_error_types += (spglib.SpglibError,)  # (indirect) requirement is >= 2.7
-        spg_2pt7 = True
 
     for trial_symprec in trial_symprecs:
         try:  # if symmetry determination fails, increase symprec first, then decrease, then criss-cross
@@ -323,13 +328,13 @@ def _cache_ready_get_sga(
             # check symmetry determination, sometimes SpacegroupAnalyzer initialises but methods fail:
             _detected_symmetry = sga._get_symmetry()
             return (sga, trial_symprec) if return_symprec else sga
-        except symm_error_types as latest_symm_error:
+        except ValueError as latest_symm_error:  # incl. SymmetryUndeterminedError (spglib failures)
             symm_error = latest_symm_error  # save before auto-deleted at end of except block
             continue
 
     raise SymmetryUndeterminedError(
         "Could not determine symmetry of input structure!"
-        + (f"Got spglib error: {spglib.get_error_message()}" if not spg_2pt7 else "")
+        + (f" Got spglib error: {spglib.get_error_message()}" if not _SPGLIB_ERRORS else "")
     ) from symm_error
 
 
@@ -351,14 +356,14 @@ def apply_symm_op_to_site(
     Args:
         symm_op (SymmOp):
             ``pymatgen`` ``SymmOp`` object.
-        site (PeriodicSite):
-            ``pymatgen`` ``PeriodicSite`` object.
+        site (|PeriodicSite|):
+            ``pymatgen`` |PeriodicSite| object.
         fractional (bool):
             If the ``SymmOp`` is in fractional or Cartesian (default)
             coordinates (i.e. to apply to ``site.frac_coords`` or
             ``site.coords``). Default: False
-        rotate_lattice (Union[Lattice, bool]):
-            Either a ``pymatgen`` ``Lattice`` object (to use as the new lattice
+        rotate_lattice (|Lattice| | bool):
+            Either a ``pymatgen`` |Lattice| object (to use as the new lattice
             basis of the transformed site, which can be provided to reduce
             computation time when looping) or ``True/False``. If ``True``
             (default), the ``SymmOp`` rotation matrix will be applied to the
@@ -393,13 +398,7 @@ def apply_symm_op_to_site(
         new_coords = symm_op.operate(site.coords)
 
     if just_unit_cell_frac_coords:
-        rotated_frac_coords = rotated_lattice.get_fractional_coords(new_coords)
-        return np.array(
-            [
-                np.mod(f, 1) if p else f
-                for p, f in zip(rotated_lattice.pbc, rotated_frac_coords, strict=False)
-            ]
-        )
+        return _to_unit_cell(rotated_lattice, rotated_lattice.get_fractional_coords(new_coords))
 
     return PeriodicSite(
         site.species,
@@ -433,7 +432,7 @@ def apply_symm_op_to_struct(
         symm_op:
             ``pymatgen`` ``SymmOp`` object.
         struct:
-            ``pymatgen`` ``Structure`` object.
+            ``pymatgen`` |Structure| object.
         fractional:
             If the ``SymmOp`` is in fractional or Cartesian (default)
             coordinates (i.e. to apply to ``site.frac_coords`` or
@@ -444,57 +443,55 @@ def apply_symm_op_to_struct(
 
     Returns:
         Structure:
-            Structure with the symmetry operation applied.
+            |Structure| with the symmetry operation applied.
     """
     # using modified version of ``pymatgen``\'s ``apply_operation`` method:
     if rotate_lattice:
         if not fractional:
             rotated_lattice = Lattice([symm_op.apply_rotation_only(row) for row in struct._lattice.matrix])
-
         else:
             rotated_lattice = Lattice(np.dot(symm_op.rotation_matrix, struct._lattice.matrix))
     else:
         rotated_lattice = struct._lattice
 
-    # note could also use ``SymmOp.operate_multi`` for speedup if ever necessary, but requires some more
-    # accounting of species ordering etc, and this isn't an efficiency bottleneck currently
-    return Structure.from_sites(
-        [
-            apply_symm_op_to_site(symm_op, site, fractional=fractional, rotate_lattice=rotated_lattice)
-            for site in struct
-        ]
+    # vectorised equivalent of ``[apply_symm_op_to_site(symm_op, site, ...) for site in struct]`` + a
+    # ``Structure.from_sites`` rebuild; site-by-site, ``pymatgen`` object creation dominates the cost:
+    if fractional:  # operate in the **original** lattice, then convert to the new lattice
+        cart_coords = struct._lattice.get_cartesian_coords(symm_op.operate_multi(struct.frac_coords))
+    else:
+        cart_coords = symm_op.operate_multi(struct.cart_coords)
+
+    return _structure_from_sites_and_coords(
+        rotated_lattice, struct.sites, rotated_lattice.get_fractional_coords(cart_coords), keep_labels=True
     )
 
 
-def summed_rms_dist(
+def summed_dist(
     struct_a: Structure, struct_b: Structure, ignored_species: list[str] | None = None
 ) -> float:
     """
-    Get the summed root-mean-square (RMS) distance between the sites of two
-    structures, in Å.
+    Get the summed distance between closest-matched sites of two structures, in
+    Å.
 
     Note that this assumes the lattices of the two structures are equal!
 
     Args:
-        struct_a: ``pymatgen`` ``Structure`` object.
-        struct_b: ``pymatgen`` ``Structure`` object.
+        struct_a: ``pymatgen`` |Structure| object.
+        struct_b: ``pymatgen`` |Structure| object.
         ignored_species:
-            List of species to ignore when calculating the RMS distance
+            List of species to ignore when calculating the summed distance
             (default: None).
 
     Returns:
         float:
-            The summed RMS distance between the sites of the two structures, in
-            Å.
+            The summed distance between the sites of the two structures, in Å,
+            or ``inf`` if any site could not be matched (i.e. the structures
+            have differing compositions).
     """
-    # orders of magnitude faster than StructureMatcher.get_rms_dist() from pymatgen
-    # (though this assumes lattices are equal)
-    # set threshold to a large number to avoid possible site-matching warnings
-    return sum(
-        get_site_mapping_indices(
-            struct_a, struct_b, threshold=1e10, dists_only=True, ignored_species=ignored_species
-        )
-    )
+    # This is orders of magnitude faster than StructureMatcher.get_rms_dist() from pymatgen (though this
+    # assumes lattices are equal). Threshold set to a large number to avoid possible site-matching warnings
+    site_mappings = get_site_mappings(struct_a, struct_b, threshold=1e10, ignored_species=ignored_species)
+    return float(sum(dist if dist is not None else float("inf") for dist, _i, _j in site_mappings))
 
 
 def get_distance_matrix(fcoords: ArrayLike, lattice: Lattice) -> np.ndarray:
@@ -505,7 +502,7 @@ def get_distance_matrix(fcoords: ArrayLike, lattice: Lattice) -> np.ndarray:
     Args:
         fcoords (ArrayLike):
             Fractional coordinates to get distances between.
-        lattice (Lattice):
+        lattice (|Lattice|):
             Lattice for the fractional coordinates.
 
     Returns:
@@ -513,7 +510,8 @@ def get_distance_matrix(fcoords: ArrayLike, lattice: Lattice) -> np.ndarray:
             Matrix of distances between the input fractional coordinates in the
             input lattice.
     """
-    return _get_distance_matrix(tuple(tuple(i) for i in fcoords), lattice)  # tuple-ify for caching
+    # tuple-ify for caching:
+    return _get_distance_matrix(tuple(tuple(row) for row in np.asarray(fcoords)), lattice)
 
 
 @lru_cache(maxsize=int(1e2))
@@ -526,15 +524,28 @@ def _get_distance_matrix(fcoords: tuple[tuple, ...], lattice: Lattice):
     hashing and caching for efficiency.
     """
     dist_matrix = np.array(lattice.get_all_distances(fcoords, fcoords))
-    return (dist_matrix + dist_matrix.T) / 2
+    dist_matrix = (dist_matrix + dist_matrix.T) / 2  # ensure ij symmetry
+    dist_matrix.flags.writeable = False  # cached array shared across callers; prevent mutation
+    return dist_matrix
+
+
+LinkageMethod = Literal["single", "complete", "average", "weighted", "centroid", "median", "ward"]
+"""
+Allowed ``method`` values for ``scipy``'s hierarchical ``linkage``.
+"""
+
+FclusterCriterion = Literal["inconsistent", "distance", "maxclust", "monocrit", "maxclust_monocrit"]
+"""
+Allowed ``criterion`` values for ``scipy``'s ``fcluster``.
+"""
 
 
 def cluster_coords(
     fcoords: ArrayLike,
     structure: Structure | Lattice,
     dist_tol: float = 0.01,
-    method: str = "single",
-    criterion: str = "distance",
+    method: LinkageMethod = "single",
+    criterion: FclusterCriterion = "distance",
 ) -> np.ndarray:
     """
     Cluster fractional coordinates based on their distances (using ``scipy``
@@ -543,32 +554,41 @@ def cluster_coords(
 
     ``method`` chooses the clustering algorithm to use with ``linkage()``
     (``"single"`` by default, matching the ``scipy`` default), along with a
-    ``dist_tol`` distance tolerance in Å. ``"single"`` corresponds to the
+    ``dist_tol`` distance tolerance in Å. ``"single"`` corresponds to the
     Nearest Point algorithm and is the recommended choice for ``method`` when
     ``dist_tol`` is small, but can be sensitive to how many fractional
     coordinates are included in ``fcoords`` (allowing for daisy-chaining of
-    sites to give large spaced-out clusters), while ``"centroid"`` or
-    ``"ward"`` are good choices to avoid this issue.
+    sites to give large spaced-out clusters), while ``"average"`` or
+    ``"complete"`` (furthest point algorithm) are good choices to avoid this
+    issue. ``"centroid"``/``"median"``/``"ward"`` should not be used for
+    ``method`` as they assume a flat Euclidean space, which is violated with
+    PBC distances.
 
     See the ``scipy`` API docs for more info.
 
     Args:
         fcoords (ArrayLike):
             Fractional coordinates to cluster.
-        structure (Structure | Lattice):
-            Structure or lattice to which the fractional coordinates
+        structure (|Structure| | |Lattice|):
+            |Structure| or |Lattice| to which the fractional coordinates
             correspond.
         dist_tol (float):
-            Distance tolerance for clustering, in Å (default: 0.01). For the
+            Distance tolerance for clustering, in Å (default: 0.01). For the
             most part, fractional coordinates with distances less than this
             tolerance will be clustered together (when ``method = "single"``,
             giving the Nearest Point algorithm, as is the default).
         method (str):
-            Clustering algorithm to use with ``linkage()`` (default:
-            ``"single"``).
+            Clustering algorithm to use with ``linkage()``. Default is
+            ``"single"`` (recommended for small ``dist_tol``), while
+            ``"average"`` or ``"complete"`` are recommended with medium/large
+            ``dist_tol`` (e.g. for candidate interstitial site clustering or
+            defect site clustering (for determining defect site competition)).
+            ``"centroid"``/``"median"``/``"ward"`` should not be used for
+            as they assume a flat Euclidean space, which is violated with PBC
+            distances.
         criterion (str):
             Criterion to use for flattening hierarchical clusters from the
-            linkage matrix, used with ``fcluster()`` (default: ``"distance"``).
+            linkage matrix, used with ``fcluster()``. Default: ``"distance"``.
 
     Returns:
         np.ndarray:
@@ -576,15 +596,27 @@ def cluster_coords(
             ``fcoords`` (i.e. corresponding to the index/number of the cluster
             to which that fractional coordinate belongs).
     """
-    if len(fcoords) == 1:  # only one input coordinates
+    fcoords = np.asarray(fcoords)
+    if len(fcoords) == 1:  # only one input coordinate
         return np.array([0])
 
     lattice = structure if isinstance(structure, Lattice) else structure.lattice
     condensed_m = squareform(get_distance_matrix(fcoords, lattice), checks=False)
     z = linkage(condensed_m, method=method)
-    # Note: with method = "centroid", the z distances are the distances between
-    # cluster centroids, while for method = "single", the z distances are the
-    # minimum distances between all points in different clusters
+    # Note: with method = "single", the z distances are the minimum pairwise distance between any point in
+    # one and any point in the other cluster (so two clusters should merge when any site in one is within
+    # ``dist_tol`` of any site in the other, and kept separate when all points in one are >``dist_tol``
+    # away from all points in the other), which of course can easily lead to daisy-chaining (for medium /
+    # large dist_tol values).
+    # With method = "complete", the z distances are instead the maximum pairwise distance between any point
+    # in one and any point in the other cluster (so two clusters should merge only when _every_ site in one
+    # is within ``dist_tol`` of _every_ site in the other cluster). Clusters are thus compact and bounded
+    # -- the diameter of any cluster is guaranteed <= ``dist_tol``, with every pair of sites within a
+    # cluster within ``dist_tol`` of each other.
+    # With method = "average", the z distances are the mean pairwise distance across all point pairs (one
+    # from each cluster), so two clusters should merge only when the average distance drops below
+    # ``dist_tol``. This is a compromise; less chain-prone than "single", less outlier-sensitive than
+    # "complete". Mean within-cluster distance is controlled, but individual pairs can exceed ``dist_tol``.
     return fcluster(z, dist_tol, criterion=criterion)
 
 
@@ -593,9 +625,9 @@ def doped_cluster_frac_coords(
     structure: Structure,
     tol: float = 0.55,
     symm_pref_dist_factor: float = 0.85,
-    method: str = "centroid",
-    criterion: str = "distance",
-) -> np.typing.NDArray:
+    method: LinkageMethod = "average",
+    criterion: FclusterCriterion = "distance",
+) -> np.ndarray:
     """
     Cluster fractional coordinates that are within a certain distance tolerance
     of each other, and return the cluster site.
@@ -609,7 +641,7 @@ def doped_cluster_frac_coords(
     possible ``min_dist``. This is because we want to favour the higher
     symmetry interstitial sites (as these are typically the more intuitive
     sites for placement, cleaner, easier for analysis etc, and work well when
-    combined with ``ShakeNBreak`` or other structure-searching techniques to
+    combined with |ShakeNBreak| or other structure-searching techniques to
     account for symmetry-breaking), but also interstitials are often
     lowest-energy when furthest from host atoms (i.e. in the largest
     interstitial voids -- particularly for fully-ionised charge states), and so
@@ -617,12 +649,15 @@ def doped_cluster_frac_coords(
 
     In ``pymatgen-analysis-defects``, the average cluster position is used,
     which breaks symmetries and is less easy to manipulate in the following
-    interstitial generation functions.
+    interstitial generation functions. ``pymatgen-analysis-defects`` also uses
+    the default ``"single"`` method for site clustering, which can lead to
+    large unwanted daisy-chaining effects, unintentionally grouping
+    interstitials with distances far larger than ``tol``.
 
     Args:
         fcoords (ArrayLike):
             Fractional coordinates of points to cluster.
-        structure (Structure):
+        structure (|Structure|):
             The host structure.
         tol (float):
             Distance tolerance for clustering Voronoi nodes. Default is 0.55 Å.
@@ -631,18 +666,26 @@ def doped_cluster_frac_coords(
             symmetry-favoured sites vs distance-to-host-favoured sites, for
             which to prefer symmetry-favoured sites. Default is 0.85.
         method (str):
-            Clustering algorithm to use with ``linkage()`` (default:
-            ``"centroid"``, better than the ``scipy`` default of ``"single``
-            for interstitial generation to avoid daisy-chaining clusters).
+            Clustering algorithm to use with ``linkage()``. Default is
+            ``"average"``, which is typically better than the ``scipy`` default
+            of ``"single`` for interstitial generation, as it avoids
+            unintentional daisy-chaining effects. Another reasonable choice is
+            ``"complete"``, which ensures that no two sites in a given cluster
+            are more than ``tol`` apart. See the docstrings and source code of
+            :func:`cluster_coords` for more details.
+            ``"centroid"``/``"median"``/``"ward"`` should not be used for
+            as they assume a flat Euclidean space, which is violated with PBC
+            distances.
         criterion (str):
             Criterion to use for flattening hierarchical clusters from the
-            linkage matrix, used with ``fcluster()`` (default: ``"distance"``).
+            linkage matrix, used with ``fcluster()`` Default is ``"distance"``.
 
     Returns:
-        np.typing.NDArray: Clustered fractional coordinates.
+        np.ndarray: Clustered fractional coordinates.
     """
+    fcoords = np.asarray(fcoords)
     if len(fcoords) == 0:
-        return None
+        return np.array([])
     if len(fcoords) == 1:
         return _vectorized_custom_round(np.mod(_vectorized_custom_round(fcoords, 5), 1), 4)  # to unit cell
 
@@ -660,7 +703,7 @@ def doped_cluster_frac_coords(
                 frac_coords.append(fcoords[j])
             else:
                 fcoord = fcoords[j]  # We need the image to combine the frac_coords properly:
-                d, image = lattice.get_distance_and_image(frac_coords[0], fcoord)
+                _d, image = lattice.get_distance_and_image(frac_coords[0], fcoord)
                 frac_coords.append(fcoord + image)
 
         frac_coords.append(np.average(frac_coords, axis=0))  # midpoint of cluster
@@ -674,10 +717,10 @@ def doped_cluster_frac_coords(
             )
             for x in frac_coords
         }
-        symmetry_favoured_site = sorted(frac_coords_scores.items(), key=lambda x: x[1])[0][0]
-        dist_favoured_site = sorted(
+        symmetry_favoured_site = min(frac_coords_scores, key=lambda x: frac_coords_scores[x])
+        dist_favoured_site, _score = min(
             frac_coords_scores.items(), key=lambda x: (x[1][1], x[1][0], *x[1][2:])
-        )[0][0]
+        )
 
         if (
             np.min(lattice.get_all_distances(symmetry_favoured_site, structure.frac_coords), axis=1)
@@ -699,126 +742,259 @@ def get_all_equiv_sites(
     dist_tol_factor: float = 1.0,
     species: str = "X",
     just_frac_coords: bool = False,
-    return_symprec_and_dist_tol_factor: bool = False,
-    fixed_symprec_and_dist_tol_factor: bool = False,
-    verbose: bool = False,
-) -> list[PeriodicSite | np.ndarray] | tuple[list[PeriodicSite | np.ndarray], float]:
+    fold_to_primitive: bool = True,
+) -> list[PeriodicSite | np.ndarray]:
     """
     Get a list of all equivalent sites of the input fractional coordinates in
     ``structure``.
+
+    If ``fold_to_primitive`` is ``True`` (default) and ``structure`` is a
+    supercell of a smaller primitive cell, the site orbit is generated in the
+    (orientation-preserving) primitive cell and then expanded back to
+    ``structure`` -- giving the complete orbit even in periodicity-breaking
+    supercells, where direct supercell symmetry analysis undercounts orbits (as
+    ``spglib`` can only use symmetry operations with integer rotation matrices
+    in the given cell basis).
 
     Tries to use hashing and caching to accelerate if possible.
 
     Args:
         frac_coords (ArrayLike):
             Fractional coordinates to get equivalent sites of.
-        structure (Structure):
-            Structure to use for the lattice, to which the fractional
+        structure (|Structure|):
+            |Structure| to use for the lattice, to which the fractional
             coordinates correspond, and for determining symmetry operations
             if not provided.
         symprec (float):
             Symmetry precision to use for determining symmetry operations.
-            Default is 0.01. If ``fixed_symprec_and_dist_tol_factor`` is
-            ``False`` (default), this value will be automatically adjusted (up
-            to 10x, down to 0.1x) until the identified equivalent sites from
-            ``spglib`` have consistent point group symmetries. Setting
-            ``verbose`` to ``True`` will print information on the trialled
-            ``symprec`` (and ``dist_tol_factor`` values), and setting
-            ``return_symprec_and_dist_tol_factor`` to ``True`` will return the
-            final ``symprec`` (and ``dist_tol_factor``) used for the equivalent
-            site generation.
+            Default is 0.01.
         dist_tol_factor (float):
             Distance tolerance for clustering generated sites (to ensure they
             are truly distinct), as a multiplicative factor of ``symprec``.
-            Default is 1.0 (i.e. ``dist_tol = symprec``, in Å). If
-            ``fixed_symprec_and_dist_tol_factor`` is ``False`` (default), this
-            value will also be automatically adjusted if necessary (up to 10x,
-            down to 0.1x)(after ``symprec`` adjustments) until the identified
-            equivalent sites from ``spglib`` have consistent point group
-            symmetries. Setting ``verbose`` to ``True`` will print information
-            on the trialled ``dist_tol_factor`` (and ``symprec``) values, and
-            setting ``return_symprec_and_dist_tol_factor`` to ``True`` will
-            return the final ``symprec`` (and ``dist_tol_factor``) used for
-            the equivalent site generation.
+            Default is 1.0 (i.e. ``dist_tol = symprec``, in Å).
         species (str):
             Species to use for the equivalent sites (default: "X").
         just_frac_coords (bool):
             If ``True``, just returns the fractional coordinates of the
-            equivalent sites (rather than ``pymatgen`` ``PeriodicSite``
+            equivalent sites (rather than ``pymatgen`` |PeriodicSite|
             objects). Default: False.
-        return_symprec_and_dist_tol_factor (bool):
-            If ``True``, returns the final symmetry precision and distance
-            tolerance factor used for the equivalent site generation (see
-            ``symprec`` and ``dist_tol_factor`` argument descriptions). Default
-            is ``False``.
-        fixed_symprec_and_dist_tol_factor (bool):
-            If ``True``, uses the provided ``symprec`` and ``dist_tol_factor``
-            values without any automatic adjustments (see ``symprec`` and
-            ``dist_tol_factor`` argument descriptions). Default is ``False``.
-        verbose (bool):
-            If ``True``, prints information on the trialled ``symprec`` and
-            ``dist_tol_factor`` values, and the identified equivalent sites.
-            Default is ``False``.
+        fold_to_primitive (bool):
+            If ``True`` (default) and ``structure`` is a supercell of a smaller
+            primitive cell, generate the site orbit in the
+            (orientation-preserving) primitive cell and expand back to
+            ``structure``, giving the complete orbit even in
+            periodicity-breaking supercells (see docstring above). If
+            ``False``, uses direct symmetry analysis of ``structure``.
 
     Returns:
         list[PeriodicSite | np.ndarray]:
             List of equivalent sites of the input fractional coordinates in
-            ``structure``, either as ``pymatgen`` ``PeriodicSite`` objects or
+            ``structure``, either as ``pymatgen`` |PeriodicSite| objects or
             as fractional coordinates (depending on the value of
             ``just_frac_coords``).
     """
-    try:
-        return _cache_ready_get_all_equiv_sites(
-            tuple(frac_coords),
-            structure,
-            symprec,
-            dist_tol_factor,
-            species,
-            just_frac_coords,
-            return_symprec_and_dist_tol_factor,
-            fixed_symprec_and_dist_tol_factor,
-            verbose,
-        )
+    args = (structure, symprec, dist_tol_factor, species, just_frac_coords, fold_to_primitive)
+    try:  # check hashability upfront, to avoid catching unrelated ``TypeError``s from the function body
+        key = (tuple(cast("Sequence", frac_coords)), *args)
+        hash(key)
     except TypeError:  # issue with hashing (possibly due to ``species`` choice), use raw function
-        return _raw_get_all_equiv_sites(
-            frac_coords,
-            structure,
-            symprec,
-            dist_tol_factor,
-            species,
-            just_frac_coords,
-            return_symprec_and_dist_tol_factor,
-            fixed_symprec_and_dist_tol_factor,
-            verbose,
-        )
+        return _raw_get_all_equiv_sites(frac_coords, *args)
+    # return fresh list (incl. cache hits) so caller mutation can't corrupt the cache:
+    return list(_cache_ready_get_all_equiv_sites(*key))
+
+
+def _get_orientation_preserving_primitive(
+    structure: Structure, symprec: float = 0.01
+) -> tuple[Structure, np.ndarray] | None:
+    """
+    Get the orientation-preserving primitive cell of ``structure`` (via
+    ``spglib`` with ``no_idealize=True``, keeping the original Cartesian
+    orientation and origin), along with the integer primitive-to-supercell.
+
+    transformation matrix ``M`` (such that:
+    ``structure.lattice.matrix = M @ primitive.lattice.matrix``).
+
+    Returns ``None`` if ``structure`` is already primitive or ``spglib``
+    primitive cell determination fails.
+    """
+    prim_and_matrix = _cache_ready_get_orientation_preserving_primitive(structure, symprec)
+    if prim_and_matrix is None:
+        return None
+    # fresh copies on every call (incl. cache hits) so caller mutation can't corrupt the cache:
+    return prim_and_matrix[0].copy(), prim_and_matrix[1].copy()
 
 
 @lru_cache(maxsize=int(1e3))
-def _cache_ready_get_all_equiv_sites(
-    frac_coords: tuple,
-    structure: Structure,
-    symprec: float = 0.01,
-    dist_tol_factor: float = 1.0,
-    species: str = "X",
-    just_frac_coords: bool = False,
-    return_symprec_and_dist_tol_factor: bool = False,
-    fixed_symprec_and_dist_tol_factor: bool = False,
-    verbose: bool = False,
-):
-    return _raw_get_all_equiv_sites(
-        frac_coords,
-        structure,
-        symprec,
-        dist_tol_factor,
-        species,
-        just_frac_coords,
-        return_symprec_and_dist_tol_factor,
-        fixed_symprec_and_dist_tol_factor,
-        verbose,
+def _cache_ready_get_orientation_preserving_primitive(
+    structure: Structure, symprec: float = 0.01
+) -> tuple[Structure, np.ndarray] | None:
+    """
+    ``_get_orientation_preserving_primitive`` code, cached.
+    """
+    # index species by the full ``site.species``, matching ``SpacegroupAnalyzer``'s convention:
+    unique_species = list(dict.fromkeys(site.species for site in structure))
+    numbers = [unique_species.index(site.species) for site in structure]
+    cell = (structure.lattice.matrix, structure.frac_coords, numbers)
+    prim_cell = None
+    with contextlib.suppress(*_SPGLIB_ERRORS):  # spglib failure -> None
+        prim_cell = spglib.standardize_cell(cell, to_primitive=True, no_idealize=True, symprec=symprec)
+    if prim_cell is None or len(prim_cell[2]) >= len(structure):
+        return None
+
+    prim_lattice = Lattice(prim_cell[0])
+    supercell_matrix = structure.lattice.matrix @ np.linalg.inv(prim_lattice.matrix)
+    int_supercell_matrix = np.rint(supercell_matrix)
+    if not np.allclose(supercell_matrix, int_supercell_matrix, atol=0.01):
+        raise ValueError(  # shouldn't happen for a true orientation-preserving primitive
+            f"Non-integer supercell matrix ({supercell_matrix}) between the input structure and its "
+            f"orientation-preserving primitive cell!"
+        )
+    prim_species = [unique_species[number] for number in prim_cell[2]]
+    return Structure(prim_lattice, prim_species, prim_cell[1]), int_supercell_matrix.astype(int)
+
+
+class _SymmetryImageClusters(NamedTuple):
+    """
+    The images of a site under every symmetry operation of a structure,
+    clustered by distance (see :func:`_clustered_symmetry_images`).
+    """
+
+    rotations: np.ndarray  # (N, 3, 3) rotation matrices of the N symmetry operations
+    images: np.ndarray  # (N, 3) unit-cell fractional coordinates of the site image under each operation
+    cluster_numbers: np.ndarray  # (N,) ``cluster_coords`` label per image; one cluster per orbit position
+    displacements: np.ndarray  # (N, 3) min-image fractional displacement of each image from the site
+    stabiliser: np.ndarray  # (N,) boolean mask over operations: the coset which fixes the site
+
+
+def _clustered_symmetry_images(
+    frac_coords: ArrayLike, structure: Structure, symprec: float, dist_tol: float
+) -> _SymmetryImageClusters | None:
+    """
+    Apply every symmetry operation of ``structure`` to ``frac_coords`` and
+    cluster the resulting (unit-cell) images by distance, partitioning the
+    operations by the orbit position they send the site to.
+
+    The operations sharing a cluster label form the coset sending the site to
+    that orbit position, and the cluster containing the site itself is the
+    stabiliser (site symmetry group).
+
+    Returns ``None`` if ``spglib`` symmetry determination fails.
+    """
+    try:
+        rotations, translations = get_sga(structure, symprec=symprec)._get_symmetry()
+        coords = np.asarray(frac_coords)
+        images = (rotations @ coords + translations) % 1  # apply ops, move to unit cell
+        cluster_numbers = cluster_coords(images, structure, dist_tol=dist_tol)
+    except Exception:  # ``spglib`` failure
+        return None
+    displacements = images - coords % 1
+    displacements -= np.rint(displacements)  # nearest periodic image
+    home = int(np.argmin(np.linalg.norm(displacements @ structure.lattice.matrix, axis=1)))
+    return _SymmetryImageClusters(
+        rotations, images, cluster_numbers, displacements, cluster_numbers == cluster_numbers[home]
     )
 
 
-_TRIAL_SYMPREC_DIST_TOL_FACTORS = np.array([1, 1.05, 0.95, 1.1, 0.9, 1.2, 0.8, 1.5, 0.75, 2, 0.5, 10, 0.1])
+def _snap_to_site_symmetry(
+    frac_coords: ArrayLike, structure: Structure, symprec: float = 0.01, dist_tol: float = 0.01
+) -> np.ndarray:
+    """
+    Snap ``frac_coords`` onto the mean position of its site-symmetry images in
+    ``structure``: its images under the operations which stabilise it (map it
+    back onto itself) -- identified as the image cluster containing the site
+    itself, as in ``_hermann_point_symmetry`` -- averaged with min-image
+    unwrapping.
+
+    For a site sitting slightly off an ideal position this returns the ideal
+    (symmetrised) position; for a site exactly on-symmetry -- or if ``spglib``
+    symmetry determination fails -- the input coordinates are returned
+    unchanged, preserving exact coordinates (and thus cache keys) for clean
+    inputs.
+    """
+    coords = np.asarray(frac_coords)
+    if (image_clusters := _clustered_symmetry_images(coords, structure, symprec, dist_tol)) is None:
+        return coords  # ``spglib`` failure; use the raw coordinates
+    shift = image_clusters.displacements[image_clusters.stabiliser].mean(axis=0)
+    if np.linalg.norm(shift @ structure.lattice.matrix) > 1e-6:  # keep exact coords unchanged for clean
+        return coords + shift  # inputs
+    return coords
+
+
+def _hermann_point_symmetry(
+    frac_coords: ArrayLike, structure: Structure, symprec: float = 0.01, dist_tol: float = 0.01
+) -> str | None:
+    """
+    Get the point symmetry of a site at ``frac_coords`` in ``structure``, as a
+    Hermann-Mauguin symbol.
+
+    This is the `stabiliser` subgroup of the site: the symmetry operations of
+    ``structure`` which map ``frac_coords`` back onto itself. These operations
+    are already generated when computing the site `orbit` (see
+    :func:`get_all_equiv_sites`) -- applying every operation to the site and
+    clustering the images partitions the operations into `cosets`, one per
+    orbit position, and the coset containing the site itself is its site
+    symmetry group. Because the orbit and the stabiliser are read off a single
+    partition of one operation set, the `orbit-stabilizer` relation holds by
+    construction, and the site symmetry is guaranteed consistent with the site
+    multiplicity.
+
+    The site symmetry is determined in the (orientation-preserving) primitive
+    cell of ``structure`` where possible, giving the correct result even in
+    periodicity-breaking supercells, and matching the frame in which
+    :func:`get_all_equiv_sites` generates the orbit.
+
+    Note that only the `rotation` parts of the stabilising operations are
+    needed: restricted to a site's stabiliser the map ``{R|t} -> R`` is
+    injective (as ``{I|t}`` fixing the site forces ``t`` to be a lattice
+    vector), so the rotations form a group isomorphic to the site symmetry
+    group, even for non-symmorphic space groups where the stabilising
+    operations carry non-zero translations.
+
+    Args:
+        frac_coords (ArrayLike):
+            Fractional coordinates of the site, in ``structure``.
+        structure (|Structure|):
+            |Structure| to determine the site point symmetry in.
+        symprec (float):
+            Symmetry precision to use for determining the symmetry operations
+            of ``structure``. Default is 0.01.
+        dist_tol (float):
+            Distance tolerance for clustering the symmetry-operation images of
+            the site, in Å (default: 0.01).
+
+    Returns:
+        str | None:
+            The Hermann-Mauguin site point symmetry symbol, or ``None`` if it
+            could not be determined (i.e. ``spglib`` failure, or the clustered
+            operations not forming a closed group -- which can happen when
+            ``dist_tol`` is large enough for the single-linkage clustering to
+            chain distinct orbit positions together).
+    """
+    return _cache_ready_hermann_point_symmetry(
+        tuple(np.asarray(frac_coords, dtype=float)), structure, symprec, dist_tol
+    )
+
+
+@lru_cache(maxsize=int(1e3))
+def _cache_ready_hermann_point_symmetry(
+    frac_coords: tuple, structure: Structure, symprec: float = 0.01, dist_tol: float = 0.01
+) -> str | None:
+    """
+    ``_hermann_point_symmetry`` code, cached.
+    """
+    coords = np.asarray(frac_coords)
+    if (prim_and_matrix := _get_orientation_preserving_primitive(structure, symprec=symprec)) is not None:
+        structure, int_supercell_matrix = prim_and_matrix
+        coords = coords @ int_supercell_matrix  # f_prim = f_super @ M
+
+    if (image_clusters := _clustered_symmetry_images(coords, structure, symprec, dist_tol)) is None:
+        return None
+    try:
+        pointgroup = spglib.get_pointgroup(image_clusters.rotations[image_clusters.stabiliser])
+    except Exception:  # clustered operations not forming a closed group
+        return None
+
+    return None if pointgroup is None else pointgroup[0].strip()
 
 
 def _raw_get_all_equiv_sites(
@@ -828,16 +1004,12 @@ def _raw_get_all_equiv_sites(
     dist_tol_factor: float = 1.0,
     species: str = "X",
     just_frac_coords: bool = False,
-    return_symprec_and_dist_tol_factor: bool = False,
-    fixed_symprec_and_dist_tol_factor: bool = False,
-    verbose: bool = False,
-):
-    # ensure sites have the same property keys, otherwise can cause issues with pymatgen primitive
+    fold_to_primitive: bool = True,
+) -> list[PeriodicSite | np.ndarray]:
+    # ensure sites have the same property keys, otherwise can cause issues with ``pymatgen`` primitive
     # structure determination:
-    if (
-        "magmom" in structure.site_properties
-    ):  # if species matches those in structure, and all the same, then use the
-        # same magmom, otherwise remove magmom from properties
+    if "magmom" in structure.site_properties:
+        # if species matches those in structure, and all equal, then use the same magmom, otherwise remove:
         matching_sites = [site for site in structure if site.species_string == str(species)]
         if matching_sites and np.std([site.properties["magmom"] for site in matching_sites]) < 0.1:
             properties = {"magmom": next(site.properties.get("magmom", 0) for site in matching_sites)}
@@ -846,102 +1018,105 @@ def _raw_get_all_equiv_sites(
     else:
         properties = {}
 
-    def _get_equiv_sites_with_given_symprec(
-        symprec: float,
-        dist_tol_factor: float,
-        just_frac_coords: bool = False,
-    ):
-        dist_tol = dist_tol_factor * symprec  # distance tolerance for clustering sites
-        sga, symprec = get_sga_and_symprec(structure, symprec=symprec)
-        symm_ops = sga.get_symmetry_operations()  # fractional symm_ops by default
+    def _clustered_orbit(structure: Structure, coords: ArrayLike, symprec: float, dist_tol: float):
+        """
+        Generate the orbit of ``coords`` under the symmetry operations of
+        ``structure`` (i.e. the set of symmetry-equivalent positions), as
+        deduplicated `unit-cell` fractional coordinates.
+        """
+        rotations, translations = get_sga(structure, symprec=symprec)._get_symmetry()
+        return cluster_sites_by_dist_tol(
+            list((rotations @ np.asarray(coords) + translations) % 1),  # apply ops, move to unit cell
+            structure,
+            dist_tol=dist_tol,
+        )
 
-        dummy_site = PeriodicSite(species, frac_coords, structure.lattice, properties=properties)
-        x_sites = [
-            apply_symm_op_to_site(
-                symm_op,
-                dummy_site,
-                fractional=True,
-                rotate_lattice=structure.lattice,  # same lattice, just want transformed frac coords
-                just_unit_cell_frac_coords=just_frac_coords,
+    def _fold_to_primitive_equiv_sites(symprec: float, dist_tol: float):
+        """
+        Generate the complete orbit of ``frac_coords`` in ``structure`` by
+        folding to the orientation-preserving primitive cell, generating the
+        orbit there with the primitive symmetry operations, and expanding back
+        to ``structure`` with the primitive lattice translations.
+
+        This gives the complete orbit even in periodicity-breaking supercells,
+        where direct supercell symmetry analysis undercounts orbits (as
+        ``spglib`` can only use symmetry operations with integer rotation
+        matrices in the given cell basis). Returns the orbit as unit-cell
+        fractional coordinates, or ``None`` if ``structure`` is already
+        primitive (no folding possible/needed).
+        """
+        if (prim_and_matrix := _get_orientation_preserving_primitive(structure, symprec=symprec)) is None:
+            return None  # already primitive (or spglib failure); use direct supercell analysis
+        prim, int_supercell_matrix = prim_and_matrix
+        prim_frac_coords = np.asarray(frac_coords) @ int_supercell_matrix  # f_prim = f_super @ M
+        prim_orbit = _clustered_orbit(prim, prim_frac_coords, symprec, dist_tol)
+
+        # expand back up to ``structure``; supercell frac coords of each orbit member, plus all primitive
+        # lattice translations within the supercell (i.e. the coset representatives):
+        coset_translations = lattice_points_in_supercell(int_supercell_matrix)
+        all_frac_coords = (
+            np.array(prim_orbit) @ np.linalg.inv(int_supercell_matrix) + coset_translations[:, None]
+        ).reshape(-1, 3) % 1
+        return cluster_sites_by_dist_tol(list(all_frac_coords), structure, dist_tol=dist_tol)
+
+    dist_tol = dist_tol_factor * symprec  # distance tolerance for clustering sites
+    orbit = None
+    if fold_to_primitive:
+        try:
+            orbit = _fold_to_primitive_equiv_sites(symprec, dist_tol)
+        except Exception as exc:
+            warnings.warn(
+                f"Equivalent-site generation via primitive-cell folding failed with error: {exc!r}. "
+                f"Falling back to direct symmetry analysis of the input structure, which can miss "
+                f"equivalent sites in periodicity-breaking supercells."
             )
-            for symm_op in symm_ops
+    if orbit is None:  # already primitive, folding disabled, or folding failed
+        orbit = _clustered_orbit(structure, frac_coords, symprec, dist_tol)
+
+    return (
+        orbit
+        if just_frac_coords
+        else [
+            PeriodicSite(species, site_frac_coords, structure.lattice, properties=properties)
+            for site_frac_coords in orbit
         ]
-        if not just_frac_coords:
-            for site in x_sites:
-                site.to_unit_cell(in_place=True)  # faster with in_place
+    )
 
-        return cluster_sites_by_dist_tol(x_sites, structure, dist_tol=dist_tol)
 
-    if fixed_symprec_and_dist_tol_factor:
-        equiv_sites = _get_equiv_sites_with_given_symprec(
-            symprec, dist_tol_factor, just_frac_coords=just_frac_coords
-        )
-        return (
-            (equiv_sites, symprec, dist_tol_factor) if return_symprec_and_dist_tol_factor else equiv_sites
-        )
-
-    # the choice of equivalent sites should give consistent site symmetries for each equivalent site (using
-    # the same ``symprec`` as for generation), however this is sometimes not the case (due to small
-    # numerical noise / ``dist_tol`` choices etc), so check that the site symmetries (according to
-    # ``symprec``) are self-consistent, and adjust ``symprec`` if not:
-    trial_symprecs = _TRIAL_SYMPREC_DIST_TOL_FACTORS * symprec
-    trial_dist_tol_factors = _TRIAL_SYMPREC_DIST_TOL_FACTORS * dist_tol_factor
-    for trial_dist_tol_factor, trial_symprec in product(trial_dist_tol_factors, trial_symprecs):
-        equiv_sites = _get_equiv_sites_with_given_symprec(
-            trial_symprec, trial_dist_tol_factor, just_frac_coords=False
-        )
-        struct_with_all_X = _get_struct_with_all_X(structure, equiv_sites)
-        sga_with_all_X = get_sga(struct_with_all_X, symprec=trial_symprec)
-        if len(set(sga_with_all_X.get_symmetry_dataset().site_symmetry_symbols[-len(equiv_sites) :])) == 1:
-            symprec = trial_symprec
-            dist_tol_factor = trial_dist_tol_factor
-            equiv_sites = [site.frac_coords for site in equiv_sites] if just_frac_coords else equiv_sites
-            if verbose:
-                print(
-                    f"Equivalent site generation succeeded (with consistent site symmetries) with symprec "
-                    f"= {symprec} & dist_tol_factor = {dist_tol_factor}, giving "
-                    f"{len(equiv_sites)} equivalent sites in the input structure."
-                )
-            break
-
-        if verbose:
-            print(
-                f"Equivalent site generation failed with symprec = {trial_symprec} & dist_tol_factor "
-                f"= {trial_dist_tol_factor}, giving {len(equiv_sites)} equivalent sites in the input "
-                f"structure."
-            )
-
-    return (equiv_sites, symprec, dist_tol_factor) if return_symprec_and_dist_tol_factor else equiv_sites
+_cache_ready_get_all_equiv_sites = lru_cache(maxsize=int(1e3))(_raw_get_all_equiv_sites)
 
 
 def cluster_sites_by_dist_tol(
-    sites: Iterable[PeriodicSite | np.ndarray[float]],
+    sites: Iterable[PeriodicSite | np.ndarray],
     structure: Structure | Lattice,
     dist_tol: float = 0.01,
-    method: str = "single",
-    criterion: str = "distance",
-) -> list[PeriodicSite | np.ndarray[float]]:
+    method: LinkageMethod = "single",
+    criterion: FclusterCriterion = "distance",
+) -> list[PeriodicSite | np.ndarray]:
     r"""
     Cluster sites based on their distances (using ``cluster_coords``).
 
     Args:
-        sites (Iterable[PeriodicSite | np.ndarray[float]]):
-            Sites to cluster, as an iterable of ``PeriodicSite`` objects or
+        sites (Iterable[|PeriodicSite| | np.ndarray]):
+            Sites to cluster, as an iterable of |PeriodicSite| objects or
             fractional coordinates.
-        structure (Structure | Lattice):
-            Structure or lattice to which the sites correspond.
+        structure (|Structure| | |Lattice|):
+            |Structure| or |Lattice| to which the sites correspond.
         dist_tol (float):
-            Distance tolerance for clustering, in Å (default: 0.01).
+            Distance tolerance for clustering, in Å (default: 0.01).
         method (str):
             Clustering algorithm to use with ``scipy``\'s ``linkage()``
-            clustering function in ``cluster_coords`` (default: ``"single"``).
+            clustering function in ``cluster_coords``. Default is ``"single"``,
+            which is the ``scipy`` default and is typically recommended when
+            ``dist_tol`` is small. See the docstrings and source code of
+            :func:`cluster_coords` for more details.
         criterion (str):
             Criterion to use for flattening hierarchical clusters from the
-            linkage matrix, used with ``fcluster()`` (default: ``"distance"``).
+            linkage matrix, used with ``fcluster()``. Default: ``"distance"``.
 
     Returns:
-        list[PeriodicSite | np.ndarray[float]]:
-            List of clustered sites, as ``PeriodicSite`` objects or fractional
+        list[PeriodicSite | np.ndarray]:
+            List of clustered sites, as |PeriodicSite| objects or fractional
             coordinates depending on the input ``sites`` type.
     """
     dist_precision_num_places = _get_num_places_for_dist_precision(structure, dist_tol)
@@ -949,7 +1124,9 @@ def cluster_sites_by_dist_tol(
     sites = list(sites)  # needs to be indexable for reducing to unique sites below
     all_frac_coords = [
         tuple(np.round(i, dist_precision_num_places))
-        for i in (sites if just_frac_coords else [site.frac_coords for site in sites])
+        for i in (
+            sites if just_frac_coords else [cast("PeriodicSite", site).frac_coords for site in sites]
+        )
     ]
     unique_frac_coords, unique_indices = np.unique(all_frac_coords, axis=0, return_index=True)
     unique_sites = [sites[i] for i in unique_indices]
@@ -966,152 +1143,143 @@ def cluster_sites_by_dist_tol(
     return [unique_sites[np.where(cn == n)[0][0]] for n in set(cn)]  # take 1st of each cluster
 
 
-# TODO: Should use equiv frac coords in primitive instead here, to avoid any possible issues with
-#  periodicity-breaking cells
 def get_min_dist_between_equiv_sites(
     site_1: PeriodicSite | Sequence[float] | Defect | DefectEntry,
     site_2: PeriodicSite | Sequence[float] | Defect | DefectEntry,
     structure: Structure | None = None,
+    structure_2: Structure | None = None,
+    strip_oxi_states: bool | None = None,
     symprec: float = 0.01,
     dist_tol_factor: float = 1.0,
-    return_symprec_and_dist_tol_factor: bool = False,
-    fixed_symprec_and_dist_tol_factor: bool = False,
-    verbose: bool = False,
-) -> float | tuple[float, float, float]:
+) -> float:
     """
-    Get the minimum distance (in Å) between equivalent sites of two input
-    site/``Defect``/``DefectEntry`` objects in a structure.
+    Get the minimum distance (in Å) between equivalent sites of two input
+    site/|Defect|/|DefectEntry| objects.
 
     Args:
-        site_1 (PeriodicSite | Sequence[float, float, float] | Defect | DefectEntry):
+        site_1 (|PeriodicSite| | Sequence[float, float, float] | |Defect| | |DefectEntry|):
             First site to get equivalent sites of, to determine minimum
             distance to equivalent sites of ``site_2``. Can be a
-            ``PeriodicSite`` object, a sequence of fractional coordinates, or a
-            ``Defect``/``DefectEntry`` object.
-        site_2 (PeriodicSite | Sequence[float, float, float] | Defect | DefectEntry):
+            |PeriodicSite| object, a sequence of fractional coordinates, or a
+            |Defect|/|DefectEntry| object.
+        site_2 (|PeriodicSite| | Sequence[float, float, float] | |Defect| | |DefectEntry|):
             Second site to get equivalent sites of, to determine minimum
             distance to equivalent sites of ``site_1``. Can be a
-            ``PeriodicSite`` object, a sequence of fractional coordinates, or a
-            ``Defect``/``DefectEntry`` object.
-        structure (Structure):
-            Structure to use for determining symmetry-equivalent sites of
-            ``site_1`` and ``site_2``. Required if ``site_1`` and ``site_2``
-            are not ``Defect`` or ``DefectEntry`` objects. Default: None.
+            |PeriodicSite| object, a sequence of fractional coordinates, or a
+            |Defect|/|DefectEntry| object.
+        structure (|Structure|):
+            |Structure| to use for determining symmetry-equivalent sites of
+            ``site_1`` (and ``site_2``, if ``structure_2`` is not set).
+            Required if ``site_1`` and ``site_2`` are not |Defect| or
+            |DefectEntry| objects. Default: None.
+        structure_2 (|Structure|):
+            Separate host |Structure| for ``site_2``, if the two sites are
+            potentially defined in different (but equivalent) host frames --
+            e.g. differently-oriented/-defined cells, primitive vs supercell
+            definitions, or differently oxi-state-decorated hosts. Each site
+            is then folded via its own host into a shared canonical primitive
+            cell (from ``get_primitive_structure``) for comparison, returning
+            ``np.inf`` if the two hosts do not correspond to matching primitive
+            structures. If ``None`` (default), taken from ``site_2`` if it is a
+            |Defect|/|DefectEntry| object, otherwise assumed to match
+            ``structure``.
+        strip_oxi_states (bool | None):
+            Whether to strip oxidation states from the host structure(s)
+            before symmetry analysis / host matching. If ``None`` (default),
+            oxidation states are only stripped when the two host structures
+            (``structure``/``structure_2``) have mismatching oxi-state
+            decorations (which can otherwise hinder host matching) -- so
+            consistently-decorated hosts retain any decoration-dependent
+            symmetry (e.g. inequivalent sites in mixed-valence hosts). Set to
+            ``True``/``False`` to always/never strip oxidation states.
         symprec (float):
             Symmetry precision to use for determining symmetry operations.
-            Default is 0.01. If ``fixed_symprec_and_dist_tol_factor`` is
-            ``False`` (default), this value will be automatically adjusted (up
-            to 10x, down to 0.1x) until the identified equivalent sites from
-            ``spglib`` have consistent point group symmetries. Setting
-            ``verbose`` to ``True`` will print information on the trialled
-            ``symprec`` (and ``dist_tol_factor`` values), and setting
-            ``return_symprec_and_dist_tol_factor`` to ``True`` will return the
-            final ``symprec`` (and ``dist_tol_factor``) used for the equivalent
-            site generation.
+            Default is 0.01.
         dist_tol_factor (float):
             Distance tolerance for clustering generated sites (to ensure they
             are truly distinct), as a multiplicative factor of ``symprec``.
-            Default is 1.0 (i.e. ``dist_tol = symprec``, in Å). If
-            ``fixed_symprec_and_dist_tol_factor`` is ``False`` (default), this
-            value will also be automatically adjusted if necessary (up to 10x,
-            down to 0.1x)(after ``symprec`` adjustments) until the identified
-            equivalent sites from ``spglib`` have consistent point group
-            symmetries. Setting ``verbose`` to ``True`` will print information
-            on the trialled ``dist_tol_factor`` (and ``symprec``) values, and
-            setting ``return_symprec_and_dist_tol_factor`` to ``True`` will
-            return the final ``symprec`` (and ``dist_tol_factor``) used for
-            the equivalent site generation.
-        return_symprec_and_dist_tol_factor (bool):
-            If ``True``, returns the final symmetry precision and distance
-            tolerance factor used for the equivalent site generation (see
-            ``symprec`` and ``dist_tol_factor`` argument descriptions). Default
-            is ``False``.
-        fixed_symprec_and_dist_tol_factor (bool):
-            If ``True``, uses the provided ``symprec`` and ``dist_tol_factor``
-            values without any automatic adjustments (see ``symprec`` and
-            ``dist_tol_factor`` argument descriptions). Default is ``False``.
-        verbose (bool):
-            If ``True``, prints information on the trialled ``symprec`` and
-            ``dist_tol_factor`` values, and the identified equivalent sites.
-            Default is ``False``.
+            Default is 1.0 (i.e. ``dist_tol = symprec``, in Å).
 
     Returns:
-        float | tuple[float, float, float]:
-            Minimum distance (in Å) between equivalent sites of ``site_1``
-            and ``site_2``, or a tuple of  (minimum distance, ``symprec``,
-            ``dist_tol_factor``) if ``return_symprec_and_dist_tol_factor`` is
-            ``True``.
+        float:
+            Minimum distance (in Å) between equivalent sites of ``site_1``
+            and ``site_2`` (``inf`` if the host structures do not match).
     """
 
-    def _parse_site_to_frac_coords(site):
-        if isinstance(site, PeriodicSite):
-            return site.frac_coords
+    def _host_structure(site) -> Structure | None:
         if isinstance(site, DefectEntry):
-            return _get_defect_supercell_frac_coords(site)
+            return site.defect.structure
         if isinstance(site, Defect):
-            return site.site.frac_coords
-        return site
+            return site.structure
+        return None  # site/frac coords provided, no host structure attached
 
-    frac_coords_1 = _parse_site_to_frac_coords(site_1)
-    frac_coords_2 = _parse_site_to_frac_coords(site_2)
-    if structure is None:
-        for site in [site_1, site_2]:
-            if isinstance(site, DefectEntry):
-                structure = _get_bulk_supercell(site)
-                break
-            if isinstance(site, Defect):
-                structure = site.structure
-                break
+    def _parse_site_to_frac_coords(site):
+        if isinstance(site, DefectEntry):
+            site = site.defect.site
+        elif isinstance(site, Defect):
+            site = site.site
+        return site.frac_coords if isinstance(site, PeriodicSite) else site  # else frac coords provided
+
+    if structure is None:  # if both ``DefectEntry``s/``Defect``s, take structure from ``site_1``:
+        structure = _host_structure(site_1) or _host_structure(site_2)
     if structure is None:
         raise ValueError(
             "Structure must be provided if site_1 and site_2 are not DefectEntry or Defect objects."
         )
+    if structure_2 is None:  # take ``site_2`` host if provided as a ``Defect``/``DefectEntry``:
+        structure_2 = _host_structure(site_2)
 
-    bulk_lattice = structure.lattice
-    bulk_supercell_sga, symprec = get_sga_and_symprec(structure, symprec=symprec)
-    symm_bulk_struct = bulk_supercell_sga.get_symmetrized_structure()
+    primitive = get_primitive_structure(structure)
 
-    def _get_equiv_frac_coords_symprec_and_dist_tol(
-        frac_coords, site, symprec=symprec, dist_tol_factor=dist_tol_factor
-    ):
+    if strip_oxi_states is None:  # default: strip only when mismatching decorations
+        strip_oxi_states = structure_2 is not None and (
+            {str(sp) for sp in structure.composition} != {str(sp) for sp in structure_2.composition}
+        )  # compare based on species string sets; Composition equality is oxi-state-insensitive
+
+    if strip_oxi_states:
+        structure = structure.copy()
+        structure.remove_oxidation_states()
+        if structure_2 is not None:
+            structure_2 = structure_2.copy()
+            structure_2.remove_oxidation_states()
+        primitive = get_primitive_structure(structure)
+
+    if different_structures := structure_2 is not None and structure_2 != structure:
+        assert structure_2 is not None  # given ``different_structures``; for ``mypy``
+        # fold each site via its own host into a shared canonical primitive:
+        prim_2 = get_primitive_structure(structure_2)
+        if (  # fast-fail for clearly-different host crystals, before matching structures below
+            len(prim_2) != len(primitive)
+            or prim_2.composition.reduced_formula != primitive.composition.reduced_formula
+        ):
+            return np.inf
+    else:
+        structure_2 = structure
+
+    def _get_equiv_fcoords(site, host_structure):
+        return get_equiv_frac_coords_in_primitive(  # returns ``None`` if no mapping found
+            _parse_site_to_frac_coords(site),
+            primitive,
+            host_structure,
+            symprec=symprec,
+            dist_tol_factor=dist_tol_factor,
+        )
+
+    with warnings.catch_warnings():
+        if different_structures:  # host equivalence not guaranteed; map failure -> ``inf`` (not an error):
+            warnings.filterwarnings("ignore", message="Could not find a mapping")
         try:
-            bulk_site = site.calculation_metadata.get("bulk_site") or _get_defect_supercell_site(site)
-        except AttributeError:  # not a DefectEntry
-            try:
-                bulk_site = site.site
-            except AttributeError:  # not a Defect
-                bulk_site = None
+            equiv_fcoords_1 = _get_equiv_fcoords(site_1, structure)
+            equiv_fcoords_2 = _get_equiv_fcoords(site_2, structure_2) if equiv_fcoords_1 else None
+        except RuntimeError:  # e.g. ``StructureMatcher.get_transformation()`` failure for similar but
+            if not different_structures:  # non-equivalent different host lattices
+                raise
+            equiv_fcoords_1 = equiv_fcoords_2 = None
 
-        equiv_sites = []
-        if bulk_site is not None:
-            with contextlib.suppress(ValueError):  # faster, but will fail for interstitials
-                equiv_sites = [i.frac_coords for i in symm_bulk_struct.find_equivalent_sites(bulk_site)]
+    if equiv_fcoords_1 is None or equiv_fcoords_2 is None:  # no mapping between host structure(s) and
+        return np.inf  # primitive
 
-        if not equiv_sites:
-            equiv_sites, symprec, dist_tol_factor = get_all_equiv_sites(
-                frac_coords,
-                symm_bulk_struct,
-                symprec=symprec,
-                dist_tol_factor=dist_tol_factor,
-                just_frac_coords=True,
-                return_symprec_and_dist_tol_factor=True,
-                fixed_symprec_and_dist_tol_factor=fixed_symprec_and_dist_tol_factor,
-                verbose=verbose,
-            )
-
-        return equiv_sites, symprec, dist_tol_factor
-
-    equiv_fcoords_1, symprec, dist_tol_factor = _get_equiv_frac_coords_symprec_and_dist_tol(
-        frac_coords_1, site_1
-    )
-    equiv_fcoords_2, symprec, dist_tol_factor = _get_equiv_frac_coords_symprec_and_dist_tol(
-        frac_coords_2, site_2
-    )
-
-    min_dist = np.min(bulk_lattice.get_all_distances(equiv_fcoords_1, equiv_fcoords_2))
-    if return_symprec_and_dist_tol_factor:
-        return min_dist, symprec, dist_tol_factor
-    return min_dist
+    return np.min(primitive.lattice.get_all_distances(equiv_fcoords_1, equiv_fcoords_2))
 
 
 def _get_symm_dataset_of_struct_with_all_equiv_sites(
@@ -1120,9 +1288,7 @@ def _get_symm_dataset_of_struct_with_all_equiv_sites(
     symprec: float = 0.01,
     dist_tol_factor: float = 1.0,
     species: str = "X",
-    return_symprec_and_dist_tol_factor: bool = False,
-    fixed_symprec_and_dist_tol_factor: bool = False,
-    verbose: bool = False,
+    fold_to_primitive: bool = True,
 ):
     """
     Get the symmetry dataset of a ``SpacegroupAnalyzer`` object of a structure
@@ -1132,58 +1298,26 @@ def _get_symm_dataset_of_struct_with_all_equiv_sites(
     Tries to use hashing and caching to accelerate if possible.
 
     Returns:
-        tuple[SpacegroupDataset, list[PeriodicSite], float, float]:
+        tuple[SpacegroupDataset, list[PeriodicSite]]:
             Symmetry dataset of the structure with all equivalent sites of
-            ``frac_coords`` added, the list of unique equivalent sites, and
-            if ``return_symprec_and_dist_tol_factor`` is ``True``, the final
-            ``symprec`` and ``dist_tol_factor`` used for the equivalent site
-            generation.
+            ``frac_coords`` added, and the list of unique equivalent sites.
     """
-    try:
-        return _cache_ready_get_symm_dataset_of_struct_with_all_equiv_sites(
-            tuple(frac_coords),
-            struct,
-            symprec,
-            dist_tol_factor,
-            species,
-            return_symprec_and_dist_tol_factor,
-            fixed_symprec_and_dist_tol_factor,
-            verbose,
-        )
-    except TypeError:  # issue with hashing (possibly due to ``species`` choice), use raw function
-        return _raw_get_symm_dataset_of_struct_with_all_equiv_sites(
-            frac_coords,
-            struct,
-            symprec,
-            dist_tol_factor,
-            species,
-            return_symprec_and_dist_tol_factor,
-            fixed_symprec_and_dist_tol_factor,
-            verbose,
-        )
-
-
-@lru_cache(maxsize=int(1e3))
-def _cache_ready_get_symm_dataset_of_struct_with_all_equiv_sites(
-    frac_coords: tuple,
-    struct: Structure,
-    symprec: float = 0.01,
-    dist_tol_factor: float = 1.0,
-    species: str = "X",
-    return_symprec_and_dist_tol_factor: bool = False,
-    fixed_symprec_and_dist_tol_factor: bool = False,
-    verbose: bool = False,
-):
-    return _raw_get_symm_dataset_of_struct_with_all_equiv_sites(
-        frac_coords,
+    args = (
         struct,
         symprec,
         dist_tol_factor,
         species,
-        return_symprec_and_dist_tol_factor,
-        fixed_symprec_and_dist_tol_factor,
-        verbose,
+        fold_to_primitive,
     )
+    try:  # check hashability upfront, to avoid catching unrelated ``TypeError``s from the function body
+        key = (tuple(cast("Sequence", frac_coords)), *args)
+        hash(key)
+    except TypeError:  # issue with hashing (possibly due to ``species`` choice), use raw function
+        return _raw_get_symm_dataset_of_struct_with_all_equiv_sites(frac_coords, *args)
+    output = _cache_ready_get_symm_dataset_of_struct_with_all_equiv_sites(*key)
+    # fresh unique-sites list on every call (incl. cache hits) so caller mutation can't corrupt the
+    # cache; the symmetry dataset is shared and should be treated as read-only:
+    return output[0], list(output[1])
 
 
 def _raw_get_symm_dataset_of_struct_with_all_equiv_sites(
@@ -1192,38 +1326,141 @@ def _raw_get_symm_dataset_of_struct_with_all_equiv_sites(
     symprec: float = 0.01,
     dist_tol_factor: float = 1.0,
     species: str = "X",
-    return_symprec_and_dist_tol_factor: bool = False,
-    fixed_symprec_and_dist_tol_factor: bool = False,
-    verbose: bool = False,
+    fold_to_primitive: bool = True,
 ):
-    equiv_sites_output = get_all_equiv_sites(
-        list(frac_coords),
-        struct,
-        symprec=symprec,
-        dist_tol_factor=dist_tol_factor,
-        species=species,
-        return_symprec_and_dist_tol_factor=True,
-        fixed_symprec_and_dist_tol_factor=fixed_symprec_and_dist_tol_factor,
-        verbose=verbose,
+    unique_sites = cast(
+        "list[PeriodicSite]",
+        get_all_equiv_sites(
+            frac_coords,
+            struct,
+            symprec=symprec,
+            dist_tol_factor=dist_tol_factor,
+            species=species,
+            fold_to_primitive=fold_to_primitive,
+        ),
     )
-    assert len(equiv_sites_output) == 3  # typing, return_symprec_and_dist_tol_factor = True
-    unique_sites, symprec, dist_tol_factor = equiv_sites_output
-    struct_with_all_X = _get_struct_with_all_X(struct, unique_sites)
-    sga_with_all_X, symprec = get_sga_and_symprec(struct_with_all_X, symprec=symprec)
-    return_tuple = (sga_with_all_X.get_symmetry_dataset(), unique_sites)
-    return (
-        (*return_tuple, symprec, dist_tol_factor) if return_symprec_and_dist_tol_factor else return_tuple
+    # decorate the structure with symmetry-averaged coordinates (for ``X`` sites), but return the raw
+    # ``unique_sites`` unchanged, so that decoration preserves the symmetry of ``struct`` for sites sitting
+    # slightly off ideal positions:
+    symmetrised_coords = _symmetrised_orbit_coords(
+        frac_coords, struct, len(unique_sites), symprec=symprec, dist_tol=dist_tol_factor * symprec
     )
-
-
-def _get_struct_with_all_X(struct, unique_sites):
-    """
-    Add all sites in unique_sites to a ``copy`` of ``struct``, and return this
-    new ``Structure``.
-    """
     struct_with_all_X = struct.copy()
-    struct_with_all_X.sites += unique_sites
-    return struct_with_all_X
+    struct_with_all_X.sites += (
+        unique_sites
+        if symmetrised_coords is None  # fallback to ``unique_sites`` if we can't symmetrise safely
+        else [
+            PeriodicSite(site.species, coords, struct.lattice, properties=site.properties)
+            for site, coords in zip(unique_sites, symmetrised_coords, strict=True)
+        ]
+    )
+    sga_with_all_X = get_sga(struct_with_all_X, symprec=symprec)
+    return sga_with_all_X.get_symmetry_dataset(), unique_sites
+
+
+_cache_ready_get_symm_dataset_of_struct_with_all_equiv_sites = lru_cache(maxsize=int(1e3))(
+    _raw_get_symm_dataset_of_struct_with_all_equiv_sites
+)
+
+
+def _symmetrised_orbit_coords(
+    frac_coords: ArrayLike,
+    struct: Structure,
+    n_sites: int,
+    symprec: float = 0.01,
+    dist_tol: float = 0.01,
+) -> list[np.ndarray] | None:
+    """
+    Get the orbit of ``frac_coords`` in ``struct`` as `symmetry-averaged`
+    fractional coordinates: the symmetry-operation images of the site,
+    clustered and then averaged within each cluster.
+
+    Averaging within clusters is symmetry-equivariant -- the operations permute
+    whole clusters, and so permute their averages -- giving an orbit which
+    exactly obeys the symmetry of ``struct``, unlike the raw images of a site
+    sitting slightly off its ideal position. Decorating ``struct`` with these
+    coordinates therefore ensures preservation of its symmetry, while
+    decorating with the raw coordinates can reduce it: errors between images
+    add, so a site ``d`` off its ideal position gives image-to-image mismatches
+    of up to ``2d``, dropping the decorated cell to a subgroup as soon as that
+    exceeds ``symprec``.
+
+    Args:
+        frac_coords (ArrayLike):
+            Fractional coordinates of the site, in ``struct``.
+        struct (|Structure|):
+            |Structure| to generate the site orbit in.
+        n_sites (int):
+            Expected number of sites in the orbit; ``None`` is returned if the
+            orbit generated here does not match this (e.g. in
+            periodicity-breaking supercells, where the orbit is obtained by
+            folding to the primitive cell and cannot be reproduced with the
+            supercell symmetry operations alone).
+        symprec (float):
+            Symmetry precision to use for determining the symmetry operations
+            of ``struct``. Default is 0.01.
+        dist_tol (float):
+            Distance tolerance for clustering the images, in Å (default: 0.01).
+
+    Returns:
+        list[np.ndarray] | None:
+            The symmetry-averaged orbit coordinates, or ``None`` if the orbit
+            could not be generated with ``n_sites`` members (e.g. in
+            periodicity-breaking supercells), in which case the raw coordinates
+            should be used.
+    """
+    if (image_clusters := _clustered_symmetry_images(frac_coords, struct, symprec, dist_tol)) is None:
+        return None  # ``spglib`` failure; use the raw coordinates
+    images, cluster_numbers = image_clusters.images, image_clusters.cluster_numbers
+    if len(set(cluster_numbers)) != n_sites:
+        return None
+
+    averaged_coords = []
+    for cluster_number in sorted(set(cluster_numbers)):
+        members = images[cluster_numbers == cluster_number]
+        displacements = members - members[0]
+        displacements -= np.rint(displacements)  # unwrap onto the nearest images of the first member, so
+        # that e.g. 0.9994 and 0.0006 average to 0.0 rather than 0.5:
+        averaged_coords.append((members[0] + displacements.mean(axis=0)) % 1)
+
+    return averaged_coords
+
+
+def _schoenflies_point_symmetry(
+    frac_coords: ArrayLike, struct: Structure, symprec: float = 0.01, **kwargs
+) -> str:
+    """
+    Get the point symmetry (in Schoenflies notation) of ``frac_coords`` in
+    ``struct``.
+
+    The `site` point symmetry is determined from the symmetry operations which
+    stabilise that site (symmetry operations which map ``frac_coords`` back
+    onto itself). Note that the `site` symmetry is used here, rather than the
+    point group of the crystal, as the site symmetry can be lower than the
+    crystal point group but not vice versa; e.g. populating all equivalent
+    sites of a ``C1`` interstitial site in a structure (such as CdTe) retains
+    the bulk point group, while the site symmetry is in fact ``C1``.
+
+    Falls back to the (much slower) dummy-species decoration approach if the
+    site symmetry cannot be determined from the stabilising operations (see
+    :func:`_hermann_point_symmetry`).
+    """
+    hermann_symbol = _hermann_point_symmetry(
+        frac_coords, struct, symprec=symprec, dist_tol=kwargs.get("dist_tol_factor", 1.0) * symprec
+    )
+    if hermann_symbol is not None:
+        return schoenflies_from_hermann(hermann_symbol)
+
+    symm_dataset, unique_sites = _get_symm_dataset_of_struct_with_all_equiv_sites(
+        frac_coords, struct, symprec=symprec, **kwargs
+    )  # get point group symbols for all unique sites, and use the highest symmetry point group symbol:
+    return max(
+        (
+            schoenflies_from_hermann(hermann_symbol)
+            for hermann_symbol in symm_dataset.site_symmetry_symbols[-len(unique_sites) :]
+        ),
+        key=group_order_from_schoenflies,
+    )
 
 
 def get_equiv_frac_coords_in_primitive(
@@ -1233,10 +1470,7 @@ def get_equiv_frac_coords_in_primitive(
     symprec: float = 0.01,
     dist_tol_factor: float = 1.0,
     equiv_coords: bool = True,
-    return_symprec_and_dist_tol_factor: bool = False,
-    fixed_symprec_and_dist_tol_factor: bool = False,
-    verbose: bool = False,
-) -> list[np.ndarray] | np.ndarray | tuple[list[np.ndarray] | np.ndarray, float, float]:
+) -> list[np.ndarray] | np.ndarray | None:
     """
     Get equivalent fractional coordinates of ``frac_coords`` (in ``supercell``)
     in the given ``primitive`` cell.
@@ -1252,179 +1486,94 @@ def get_equiv_frac_coords_in_primitive(
         frac_coords (ArrayLike):
             Fractional coordinates in the supercell, for which to get
             equivalent coordinates in the primitive cell.
-        primitive (Structure):
+        primitive (|Structure|):
             Primitive cell structure.
-        supercell (Structure):
+        supercell (|Structure|):
             Supercell structure.
         symprec (float):
             Symmetry precision to use for determining symmetry operations.
-            Default is 0.01. If ``fixed_symprec_and_dist_tol_factor`` is
-            ``False`` (default), this value will be automatically adjusted (up
-            to 10x, down to 0.1x) until the identified equivalent sites from
-            ``spglib`` have consistent point group symmetries. Setting
-            ``verbose`` to ``True`` will print information on the trialled
-            ``symprec`` (and ``dist_tol_factor`` values), and setting
-            ``return_symprec_and_dist_tol_factor`` to ``True`` will return the
-            final ``symprec`` (and ``dist_tol_factor``) used for the equivalent
-            site generation.
+            Default is 0.01.
         dist_tol_factor (float):
             Distance tolerance for clustering generated sites (to ensure they
             are truly distinct), as a multiplicative factor of ``symprec``.
-            Default is 1.0 (i.e. ``dist_tol = symprec``, in Å). If
-            ``fixed_symprec_and_dist_tol_factor`` is ``False`` (default), this
-            value will also be automatically adjusted if necessary (up to 10x,
-            down to 0.1x)(after ``symprec`` adjustments) until the identified
-            equivalent sites from ``spglib`` have consistent point group
-            symmetries. Setting ``verbose`` to ``True`` will print information
-            on the trialled ``dist_tol_factor`` (and ``symprec``) values, and
-            setting ``return_symprec_and_dist_tol_factor`` to ``True`` will
-            return the final ``symprec`` (and ``dist_tol_factor``) used for
-            the equivalent site generation.
+            Default is 1.0 (i.e. ``dist_tol = symprec``, in Å).
         equiv_coords (bool):
             If ``True``, returns a list of equivalent fractional coords in the
             primitive cell. If ``False``, returns the first equivalent
             fractional coordinates in the list, sorted using
             ``_frac_coords_sort_func``. Default: ``True``.
-        return_symprec_and_dist_tol_factor (bool):
-            If ``True``, returns the final symmetry precision and distance
-            tolerance factor used for the equivalent site generation (see
-            ``symprec`` and ``dist_tol_factor`` argument descriptions). Default
-            is ``False``.
-        fixed_symprec_and_dist_tol_factor (bool):
-            If ``True``, uses the provided ``symprec`` and ``dist_tol_factor``
-            values without any automatic adjustments (see ``symprec`` and
-            ``dist_tol_factor`` argument descriptions). Default is ``False``.
-        verbose (bool):
-            If ``True``, prints information on the trialled ``symprec`` and
-            ``dist_tol_factor`` values, and the identified equivalent sites.
-            Default is ``False``.
 
     Returns:
-        list[np.ndarray] | np.ndarray | tuple[list[np.ndarray] | np.ndarray, float, float]:
+        list[np.ndarray] | np.ndarray | None:
             List of equivalent fractional coordinates in the primitive cell, or
             the first equivalent fractional coordinate in the list (sorted
             using ``_frac_coords_sort_func``), depending on the value of
-            ``equiv_coords``. If ``return_symprec_and_dist_tol_factor`` is
-            ``True``, also returns the final ``symprec`` and
-            ``dist_tol_factor`` used for the equivalent site generation.
+            ``equiv_coords``. ``None`` if no mapping between the primitive and
+            supercell structures could be found.
     """
-    trial_symprecs = _TRIAL_SYMPREC_DIST_TOL_FACTORS * symprec
-    trial_dist_tol_factors = _TRIAL_SYMPREC_DIST_TOL_FACTORS * dist_tol_factor
-    for trial_dist_tol_factor, trial_symprec in product(trial_dist_tol_factors, trial_symprecs):
-        # sometimes we can have edge cases where slight numerical differences cause issues with
-        # dist_tol/symprec choices, and then primitive cell determination as a result, so scan over
-        # some values if necessary. Here we scan over symprec values first (following the approach in
-        # ``get_all_equiv_sites``), then dist_tol values -- this approach was found to be best from testing
-        equiv_sites_output = get_all_equiv_sites(
-            frac_coords,
-            supercell,
-            symprec=trial_symprec,
-            dist_tol_factor=trial_dist_tol_factor,
-            return_symprec_and_dist_tol_factor=True,
-            fixed_symprec_and_dist_tol_factor=fixed_symprec_and_dist_tol_factor,
-            verbose=verbose,
-        )
-        assert len(equiv_sites_output) == 3  # typing, return_symprec_and_dist_tol_factor = True
-        unique_sites, adjusted_trial_symprec, adjusted_trial_dist_tol_factor = equiv_sites_output
-        supercell_with_all_X = _get_struct_with_all_X(supercell, unique_sites)
-        prim_with_all_X = get_primitive_structure(
-            supercell_with_all_X, ignored_species=["X"], symprec=adjusted_trial_symprec
-        )
+    from doped.utils.configurations import get_transformation_from_s2_to_s1  # avoid circular import
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=UserWarning)
-            rotated_struct, matrix = _rotate_and_get_supercell_matrix(
-                prim_with_all_X,
-                primitive,
-                ltol=adjusted_trial_symprec,
-                atol=100 * adjusted_trial_symprec,  # default is 1
-            )
-        if fixed_symprec_and_dist_tol_factor:
-            break  # just take first attempt
+    # get the affine map ``f -> (f @ M + t) % 1`` taking supercell frac coords to primitive frac coords,
+    # using strict ``StructureMatcher`` tolerances so that a successful match certifies a rigid isometry
+    # mapping every supercell atom onto a same-element primitive atom within ``symprec * dist_tol_factor``
+    # Å (``stol`` is this distance tolerance in SM's normalised units: ``dist * (n/V)^(1/3)``). Any two
+    # such maps differ only by a symmetry operation of ``primitive``, so the generated equivalent sites are
+    # independent of the choice made here. Cached (in ``get_transformation_from_s2_to_s1``), as the map
+    # depends only on the host pair and tolerances:
+    stol = symprec * dist_tol_factor * (len(supercell) / supercell.volume) ** (1 / 3)
+    transformation = get_transformation_from_s2_to_s1(
+        supercell,
+        primitive,
+        min_stol=stol,
+        max_stol=stol,  # min = max -> single strict trial, no upward stol scanning
+        ltol=1e-4,
+        angle_tol=0.01,
+        scale=False,  # don't rescale volumes; hydrostatic strain must fail the match
+        attempt_supercell=True,
+    )
+    if transformation is None:
+        # no strict-tolerance match (e.g. distorted/noisy or independently-relaxed cells); retry with
+        # default ``StructureMatcher`` tolerances (``ltol=0.2``, ``angle_tol=5``, ``scale=True``, scanning
+        # ``stol`` upward to 0.3) -- the standard structure-equivalence criterion in ``doped`` -- so
+        # approximately-equivalent hosts can still be folded, with the folded coordinates then symmetrised
+        # and re-expanded below (handling small distortions of the input cells):
+        transformation = get_transformation_from_s2_to_s1(supercell, primitive, attempt_supercell=True)
 
-        if rotated_struct is not None:
-            symprec = adjusted_trial_symprec
-            dist_tol_factor = adjusted_trial_dist_tol_factor
-            if verbose:
-                print(
-                    f"Succeeded folding to primitive cell of equivalent supercell sites, with symprec = "
-                    f"{symprec}, dist_tol_factor = {dist_tol_factor}."
-                )
-            break
-
-        if verbose:
-            print(
-                f"Failed folding to primitive cell of equivalent supercell sites, with symprec = "
-                f"{symprec}, dist_tol_factor = {dist_tol_factor}."
-            )
-
-    if rotated_struct is None:
+    if transformation is None:  # no mapping found even with default tolerances
         warnings.warn(
             "Could not find a mapping between the primitive and supercell structures! You may need to "
             "tune the symprec/dist_tol parameters for this system."
         )
         return None
 
+    # affine fold map found, so fold the input site directly (any one orbit member suffices, as the
+    # complete orbit is regenerated in the primitive cell below):
+    M, t, _mapping = transformation  # M: integer supercell matrix relating the lattices
+    translation = (-t @ M) % 1  # SM convention: prim_supercell_frac + t = supercell_frac
     dist_tol = symprec * dist_tol_factor
-    primitive_with_all_X = rotated_struct * matrix
-    orig_rms_dist = summed_rms_dist(primitive, primitive_with_all_X, ignored_species=["X"])
-    if orig_rms_dist != 0:
-        # may have different primitive cell definitions, try re-orienting
-        from doped.utils.configurations import orient_s2_like_s1
-        from doped.utils.supercells import min_dist
+    # symmetrise the folded coords by averaging over their site-symmetry images, so a slightly-off-symmetry
+    # input site folds to its ideal (symmetrized) primitive cell position:
+    folded_frac_coords = _snap_to_site_symmetry(
+        (np.asarray(frac_coords) @ M + translation) % 1, primitive, symprec=symprec, dist_tol=dist_tol
+    )
 
-        orig_min_dist = min_dist(primitive_with_all_X, ignored_species=["X"])
-        reoriented_primitive_with_all_X = orient_s2_like_s1(
-            primitive,
-            primitive_with_all_X,
-            primitive_cell=False,
-            ignored_species=["X"],
-            comparator=ElementComparator(),
-        )
-        new_min_dist = min_dist(reoriented_primitive_with_all_X, ignored_species=["X"])
-        new_rms_dist = summed_rms_dist(primitive, reoriented_primitive_with_all_X, ignored_species=["X"])
-        if (
-            abs(new_rms_dist - orig_rms_dist) > abs(orig_min_dist - new_min_dist)
-            and abs(orig_min_dist - new_min_dist) < dist_tol * 2
-        ):  # only take re-oriented cell if it improves RMS diff and doesn't significantly change min_dist
-            primitive_with_all_X = reoriented_primitive_with_all_X
-            dist_tol = max(dist_tol, abs(orig_min_dist - new_min_dist))
-            dist_tol_factor = dist_tol / symprec
-
-    # now re-apply ``get_all_equiv_sites`` to each site primitive cell X site, to account for possible
-    # periodicity-breaking in the supercell, which would then only give a subset of the actual equivalent
-    # sites in the primitive cell:
-    if verbose:
-        print("Regenerating equivalent sites in primitive cell...")
-    all_equiv_prim_frac_coords = cluster_sites_by_dist_tol(
+    # generate the complete orbit of the folded site in the primitive cell (also handling possible
+    # periodicity-breaking in the supercell, where supercell symmetry analysis alone would only give a
+    # subset of the actual equivalent sites in the primitive cell):
+    prim_coord_list = sorted(
         [
-            equiv_frac_coords
-            for site in primitive_with_all_X.sites
-            if site.specie.symbol == "X"
+            _vectorized_custom_round(np.mod(_vectorized_custom_round(equiv_frac_coords), 1))
             for equiv_frac_coords in get_all_equiv_sites(
-                site.frac_coords,
+                folded_frac_coords,
                 primitive,
                 just_frac_coords=True,
                 symprec=symprec,
                 dist_tol_factor=dist_tol_factor,
-                fixed_symprec_and_dist_tol_factor=fixed_symprec_and_dist_tol_factor,
-                verbose=verbose,
             )
-        ],
-        primitive.lattice,
-        dist_tol=dist_tol,
-    )
-
-    prim_coord_list = sorted(
-        [
-            _vectorized_custom_round(np.mod(_vectorized_custom_round(frac_coords), 1))
-            for frac_coords in all_equiv_prim_frac_coords
         ],
         key=_frac_coords_sort_func,
     )
 
-    if return_symprec_and_dist_tol_factor:
-        return (prim_coord_list if equiv_coords else prim_coord_list[0]), symprec, dist_tol_factor
     return prim_coord_list if equiv_coords else prim_coord_list[0]
 
 
@@ -1439,9 +1588,9 @@ def are_equivalent_lattices(
     cell sizes.
 
     Args:
-        lattice_1 (Lattice | Structure):
+        lattice_1 (|Lattice| | |Structure|):
             The first lattice to check for equivalence.
-        lattice_2 (Lattice | Structure):
+        lattice_2 (|Lattice| | |Structure|):
             The second lattice to check for equivalence.
         ltol (float):
             Fractional tolerance for matching lattice vector lengths.
@@ -1461,7 +1610,7 @@ def are_equivalent_lattices(
 
 def _rotate_and_get_supercell_matrix(
     prim_struct: Structure, target_struct: Structure, ltol: float = 1e-5, atol: float = 1
-) -> tuple[Structure, np.ndarray]:
+) -> tuple[Structure, np.ndarray] | tuple[None, None]:
     """
     Rotates the input ``prim_struct`` to match the ``target_struct``
     orientation, and returns the supercell matrix to convert from the rotated
@@ -1470,9 +1619,9 @@ def _rotate_and_get_supercell_matrix(
     Returns ``(None, None)`` if no mapping is found.
 
     Args:
-        prim_struct (Structure):
+        prim_struct (|Structure|):
             The primitive structure.
-        target_struct (Structure):
+        target_struct (|Structure|):
             The target structure to match.
         ltol (float):
             Length tolerance for matching the lattice vectors (default: 1e-5).
@@ -1528,7 +1677,7 @@ def translate_structure(
     Translate a structure and its sites by a given vector (**not in place**).
 
     Args:
-        structure: ``pymatgen`` ``Structure`` object.
+        structure: ``pymatgen`` |Structure| object.
         vector: Translation vector, fractional or Cartesian.
         frac_coords:
             Whether the input vector is in fractional coordinates.
@@ -1538,15 +1687,94 @@ def translate_structure(
             (Default: True)
 
     Returns:
-        ``pymatgen`` ``Structure`` object with translated sites.
+        ``pymatgen`` |Structure| object with translated sites.
     """
-    translated_structure = structure.copy()
-    return translated_structure.translate_sites(
-        indices=list(range(len(translated_structure))),
-        vector=vector,
-        to_unit_cell=to_unit_cell,
-        frac_coords=frac_coords,
+    # vectorised equivalent of ``structure.copy().translate_sites(range(len(structure)), ...)``, avoiding
+    # both the copy and the per-site loop (``pymatgen`` site-object creation dominates the cost):
+    lattice = structure.lattice
+    new_frac_coords = (
+        structure.frac_coords + vector
+        if frac_coords
+        else lattice.get_fractional_coords(structure.cart_coords + vector)
     )
+    return _structure_from_sites_and_coords(
+        lattice,
+        structure.sites,
+        _to_unit_cell(lattice, new_frac_coords) if to_unit_cell else new_frac_coords,
+        keep_labels=True,
+        charge=structure._charge,
+        properties=structure.properties,
+    )
+
+
+def remove_translation_drift(
+    defect_supercell: Structure, bulk_supercell: Structure, defect_frac_coords: ArrayLike
+) -> tuple[Structure, np.ndarray]:
+    """
+    Remove the rigid translation ('drift') of the relaxed ``defect_supercell``
+    with respect to ``bulk_supercell`` -- i.e. shift it so that the mean
+    displacement (net translation) of its host atoms from their bulk sites is
+    zero -- returning the shifted defect supercell and defect site fractional
+    coordinates.
+
+    Rattled structures (e.g. from ``ShakeNBreak``) carry a random net centroid
+    offset of order ``stdev/sqrt(N)``, which relaxation conserves (the net
+    force on a periodic cell being zero) -- so this offset survives into the
+    final structure (e.g. ~0.03 Å for a 216-site cell rattled at 0.25 Å), where
+    it adds to every site displacement measured against the bulk (as in
+    ``calc_site_displacements``) and appears as a rigid step between the
+    relaxed and bulk-padded regions of a stenciled supercell.
+
+    Similar to ``_remove_net_translation`` in ``shakenbreak.distortions``, but
+    for differing compositions. The host-atom mean is exact for vacancies and
+    substitutions; for interstitials it carries a residual bias of
+    ``-(interstitial displacement)/N_host``, as the interstitial has no bulk
+    counterpart and so contributes no displacement to the sum.
+
+    Args:
+        defect_supercell (|Structure|):
+            The relaxed defect supercell.
+        bulk_supercell (|Structure|):
+            The bulk (reference) supercell.
+        defect_frac_coords (ArrayLike):
+            Fractional coordinates of the defect site in the defect supercell,
+            used to determine the drift-removed defect site coordinates.
+
+    Returns:
+        tuple[|Structure|, np.ndarray]:
+            The drift-removed defect supercell, and the defect site fractional
+            coordinates in its frame.
+    """
+    frac_coords, bulk_frac_coords = defect_supercell.frac_coords, bulk_supercell.frac_coords
+    bulk_matches: dict[int, list[tuple[float, int]]] = {}  # bulk site -> [(distance, defect site), ...]
+    for distance, index, bulk_index in get_site_mappings(
+        defect_supercell, bulk_supercell, allow_duplicates=True, threshold=np.inf
+    ):
+        if distance is not None and index is not None and bulk_index is not None:  # species in bulk
+            # add to bulk_matches; kept sorted by distance (for later qualification):
+            insort(bulk_matches.setdefault(bulk_index, []), (distance, index))
+
+    # a bulk site mapped to two defect atoms is either a host site plus the defect atom (e.g. antisite
+    # substituent or same-species interstitial, which have no bulk site of their own) or perhaps the centre
+    # of a split interstitial; the closest match is kept only if it is clearly the host -- here we require
+    # it to be at least twice as close as the next match to decide this -- otherwise both are dropped
+    # (keeping either half of a split interstitial would bias the mean by ~|u_defect|/N_host)
+    pair_indices = np.array(
+        [(c[0][1], b) for b, c in bulk_matches.items() if len(c) == 1 or 2 * c[0][0] <= c[1][0]]
+    )
+    if not len(pair_indices):  # no usable host site pairs; e.g. no species in common (mismatched inputs)
+        raise ValueError(
+            "No host atoms could be matched between the defect and bulk supercells, so the translation "
+            "drift between them cannot be determined! Are these matching defect/bulk supercells?"
+        )
+
+    drift = pbc_diff(  # minimum image
+        frac_coords[pair_indices[:, 0]], bulk_frac_coords[pair_indices[:, 1]]
+    ).mean(axis=0)
+    defect_fcoords = np.array(defect_frac_coords) - drift  # follows the atoms; note that a _vacancy_
+    # site is defined in the bulk frame instead, so callers should keep their input coords in that case
+
+    return translate_structure(defect_supercell, -drift, frac_coords=True), defect_fcoords
 
 
 def _get_supercell_matrix_and_possibly_redefine_prim(
@@ -1567,8 +1795,8 @@ def _get_supercell_matrix_and_possibly_redefine_prim(
     primitive cell definitions from spglib.
 
     Args:
-        prim_struct: ``pymatgen`` ``Structure`` object of the primitive cell.
-        target_struct: ``pymatgen`` ``Structure`` object of the target cell.
+        prim_struct: ``pymatgen`` |Structure| object of the primitive cell.
+        target_struct: ``pymatgen`` |Structure| object of the target cell.
         sga:
             ``SpacegroupAnalyzer`` object of the primitive cell. If ``None``,
             will be computed from ``prim_struct``.
@@ -1610,7 +1838,7 @@ def _get_supercell_matrix_and_possibly_redefine_prim(
 
         return prim_struct, transformation_matrix
 
-    rms_dists_w_candidate_prim_structs_and_T_matrices = []
+    summed_dists_w_candidate_prim_structs_and_T_matrices = []
     # Could also apply possible origin shifts to other structs (refined, find_primitive) as well,
     # if we find any structures for which this code still fails
     candidate_prim_structs = [
@@ -1632,7 +1860,7 @@ def _get_supercell_matrix_and_possibly_redefine_prim(
             # not integer or doesn't exactly match bulk supercell, so bad transformation matrix, skip
             continue
         new_prim_struct = Structure.from_sites([site.to_unit_cell() for site in new_prim_struct])
-        rms_dist_to_target = summed_rms_dist(
+        summed_dist_to_target = summed_dist(
             Structure.from_sites(
                 [
                     site.to_unit_cell()
@@ -1641,12 +1869,12 @@ def _get_supercell_matrix_and_possibly_redefine_prim(
             ),
             target_struct,
         )
-        rms_dists_w_candidate_prim_structs_and_T_matrices.append(
-            (rms_dist_to_target, new_prim_struct, transformation_matrix)
+        summed_dists_w_candidate_prim_structs_and_T_matrices.append(
+            (summed_dist_to_target, new_prim_struct, transformation_matrix)
         )
 
     closest_match = sorted(  # sort to get ideal primitive cell definition
-        rms_dists_w_candidate_prim_structs_and_T_matrices,
+        summed_dists_w_candidate_prim_structs_and_T_matrices,
         key=lambda x: (
             round(x[0], 3),
             _lattice_matrix_sort_func(x[1].lattice.matrix),
@@ -1683,8 +1911,11 @@ def _get_candidate_prim_structs(structure, **kwargs):
         [structure, pmg_prim_struct] if len(structure) == len(pmg_prim_struct) else [pmg_prim_struct]
     )
 
+    prev_struct = None
     for _i in range(4):
         struct = sga.get_primitive_standard_structure()
+        if prev_struct is not None and struct == prev_struct:
+            break  # standardisation converged; further iterations just duplicate these candidates
         candidate_prim_structs.append(struct)
 
         spglib_dataset = sga.get_symmetry_dataset()
@@ -1692,6 +1923,7 @@ def _get_candidate_prim_structs(structure, **kwargs):
             candidate_prim_structs.append(translate_structure(struct, spglib_dataset.origin_shift))
 
         sga = get_sga(struct, sga._symprec)  # use same symprec
+        prev_struct = struct
 
     candidate_prim_structs.append(sga.find_primitive())
     for candidate_conv_struct in [sga.get_refined_structure(), sga.get_conventional_standard_structure()]:
@@ -1724,23 +1956,17 @@ def get_wyckoff(
     Args:
         frac_coords (ArrayLike):
             Fractional coordinates of the site to get the Wyckoff label of.
-        struct (Structure):
-            Structure for which ``frac_coords`` corresponds to.
+        struct (|Structure|):
+            |Structure| for which ``frac_coords`` corresponds to.
         equiv_sites (bool):
             If ``True``, returns a tuple of (Wyckoff label, list of equivalent
             sites). Default is ``False``.
         symprec (float):
             Symmetry precision to use for determining symmetry operations.
-            Default is 0.01. If ``fixed_symprec_and_dist_tol_factor`` is
-            ``False`` (default), this value will be automatically adjusted (up
-            to 10x, down to 0.1x) until the identified equivalent sites from
-            ``spglib`` have consistent point group symmetries. Setting
-            ``verbose`` to ``True`` will print information on the trialled
-            ``symprec`` (and ``dist_tol_factor`` values).
+            Default is 0.01.
         **kwargs:
             Additional keyword arguments to pass to ``get_all_equiv_sites``,
-            such as ``dist_tol_factor``, ``fixed_symprec_and_dist_tol_factor``,
-            and ``verbose``.
+            such as ``dist_tol_factor``.
 
     Returns:
         str | tuple:
@@ -1749,11 +1975,7 @@ def get_wyckoff(
             equivalent sites in the structure.
     """
     symm_dataset, unique_sites = _get_symm_dataset_of_struct_with_all_equiv_sites(
-        frac_coords,
-        struct,
-        symprec=symprec,
-        return_symprec_and_dist_tol_factor=False,
-        **kwargs,
+        frac_coords, struct, symprec=symprec, **kwargs
     )
     conv_cell_factor = len(symm_dataset.std_positions) / len(symm_dataset.wyckoffs)
     multiplicity = int(conv_cell_factor * len(unique_sites))
@@ -1772,7 +1994,7 @@ def _struct_sort_func(struct: Structure | np.ndarray) -> tuple:
 
     Args:
         struct:
-            ``pymatgen`` ``Structure`` object, or an array of fractional
+            ``pymatgen`` |Structure| object, or an array of fractional
             coordinates of sites in the structure (in which case the lattice
             matrix metric is skipped).
 
@@ -1828,6 +2050,10 @@ def _lattice_matrix_sort_func(lattice_matrix: np.ndarray) -> tuple:
     - maximum number of abs(x), abs(y), abs(z) that are equal
     - a, b, c magnitudes (favouring c >= b >= a)
 
+    Signs and equalities of matrix elements are compared after rounding to 6
+    decimal places, so that float noise (e.g. ``-4e-16`` entries from Niggli
+    reduction) doesn't affect the ordering.
+
     Args:
         lattice_matrix (np.ndarray): Lattice matrix to sort.
 
@@ -1837,16 +2063,17 @@ def _lattice_matrix_sort_func(lattice_matrix: np.ndarray) -> tuple:
 
     def is_symmetric(matrix: np.ndarray, tol: float = 1e-3) -> bool:
         iu = np.triu_indices_from(matrix, k=1)  # indices of upper triangle of matrix
-        return np.all(np.abs(matrix[iu] - matrix.T[iu]) <= tol)
+        return bool(np.all(np.abs(matrix[iu] - matrix.T[iu]) <= tol))
 
     is_diagonal = np.all(np.abs(lattice_matrix[~np.eye(3, dtype=bool)]) < 1e-3)
     symmetric = is_diagonal or is_symmetric(lattice_matrix)
-    num_negs = np.sum(lattice_matrix < 0)
+    rounded_matrix = np.round(lattice_matrix, 6)  # round off float noise (e.g. -4e-16)
+    num_negs = np.sum(rounded_matrix < 0)
     diag_sum = np.round(np.sum(np.abs(np.diag(lattice_matrix))), 1)
-    flat_matrix = lattice_matrix.ravel()
-    unique_vals, counts = np.unique(flat_matrix, return_counts=True)
+    flat_matrix = rounded_matrix.ravel()
+    _unique_vals, counts = np.unique(flat_matrix, return_counts=True)
     num_equals = np.sum(counts * (counts + 1) // 2)
-    abs_vals, abs_counts = np.unique(np.abs(flat_matrix), return_counts=True)
+    _abs_vals, abs_counts = np.unique(np.abs(flat_matrix), return_counts=True)
     num_abs_equals = np.sum(abs_counts * (abs_counts + 1) // 2)
     a, b, c = np.linalg.norm(lattice_matrix, axis=1)
 
@@ -1873,13 +2100,13 @@ def get_clean_structure(
     diagonals and c >= b >= a).
 
     Args:
-        structure (Structure): Structure object.
+        structure (|Structure|): |Structure| object.
         return_T (bool):
             Whether to return the transformation matrix from the original
             structure lattice to the new structure lattice (T * Orig = New).
             (Default = False)
         dist_precision (float):
-            The desired distance precision in Å for rounding of lattice
+            The desired distance precision in Å for rounding of lattice
             parameters and fractional coordinates. (Default: 0.001)
         niggli_reduce (bool):
             Whether to Niggli reduce the lattice before searching for the
@@ -1894,7 +2121,7 @@ def get_clean_structure(
             structure lattice to the new structure lattice (T * Orig = New).
     """
     lattice = structure.lattice
-    if np.all(lattice.matrix <= 0):
+    if np.all(np.round(lattice.matrix, 6) <= 0):  # ignore float noise, as in ``_lattice_matrix_sort_func``
         lattice = Lattice(lattice.matrix * -1)
     possible_lattice_matrices = [
         lattice.matrix,
@@ -1915,13 +2142,13 @@ def get_clean_structure(
 
     possible_lattice_matrices.sort(key=_lattice_matrix_sort_func)
     new_lattice_matrix = possible_lattice_matrices[0]
-    if np.all(new_lattice_matrix <= 0):
+    if np.all(np.round(new_lattice_matrix, 6) <= 0):  # round off any float noise
         new_lattice_matrix = new_lattice_matrix * -1
 
     new_structure = Structure(
         new_lattice_matrix,
         structure.species_and_occu,
-        structure.cart_coords,  # type: ignore
+        structure.cart_coords,
         coords_are_cartesian=True,
         to_unit_cell=True,
         site_properties=structure.site_properties,
@@ -1989,21 +2216,21 @@ def get_primitive_structure(
 ):
     """
     Get a consistent/deterministic primitive structure from a ``pymatgen``
-    ``Structure``.
+    |Structure|.
 
     For some materials (e.g. zinc blende), there are multiple equivalent
     primitive cells (e.g. Cd (0,0,0) & Te (0.25,0.25,0.25); Cd (0,0,0) & Te
     (0.75,0.75,0.75) for F-43m CdTe), so for reproducibility and in line with
     most structure conventions/definitions, take the one with the cleanest
-    lattice and structure definition, according to ``struct_sort_func``.
+    lattice and structure definition, according to ``_struct_sort_func``.
 
     If ``ignored_species`` is set, then the sorting function used to determine
     the ideal primitive structure will ignore sites with species in
     ``ignored_species``.
 
     Args:
-        structure (Structure):
-            Structure to get the corresponding primitive structure of.
+        structure (|Structure|):
+            |Structure| to get the corresponding primitive structure of.
         ignored_species (list | None):
             List of species to ignore when determining the ideal primitive
             structure. (Default: None)
@@ -2027,13 +2254,15 @@ def get_primitive_structure(
     cache_ready_ignored_species = tuple(ignored_species) if ignored_species is not None else None
     cache_ready_kwargs = tuple(kwargs.items()) if kwargs else None
 
-    return _cache_ready_get_primitive_structure(
+    output = _cache_ready_get_primitive_structure(
         structure,
         ignored_species=cache_ready_ignored_species,
         clean=clean,
         return_all=return_all,
         kwargs=cache_ready_kwargs,
     )
+    # copy on every call (incl. cache hits) so caller mutation can't corrupt the cached structure(s):
+    return [struct.copy() for struct in output] if return_all else output.copy()
 
 
 @lru_cache(maxsize=int(1e3))
@@ -2046,15 +2275,21 @@ def _cache_ready_get_primitive_structure(
 ):
     """
     ``get_primitive_structure`` code, with hashable input arguments for caching
-    (using ``Structure`` hash function from ``doped.utils.efficiency``).
+    (using |Structure| hash function from ``doped.utils.efficiency``).
     """
     # clean structure site_properties (if mismatching ``None`` values present, can mess with primitive
     # structure determination) -- this can happen if e.g. a slab structure is input with "bulk_wyckoff"
-    # etc site properties:
-    for key, val in list(structure.site_properties.items()):
-        if any(i is not None for i in val) and any(i is None for i in val):
-            structure.site_properties.pop(key, None)
-            for site in structure:
+    # etc site properties. Done on a copy, so that neither the caller's structure nor this function's
+    # (already-captured) ``lru_cache`` key is mutated:
+    mismatching_props = [
+        key
+        for key, val in structure.site_properties.items()
+        if any(i is not None for i in val) and any(i is None for i in val)
+    ]
+    if mismatching_props:
+        structure = structure.copy()
+        for site in structure:
+            for key in mismatching_props:
                 site.properties.pop(key, None)
 
     kwargs_dict = dict(kwargs) if kwargs is not None else {}
@@ -2099,7 +2334,7 @@ def get_spglib_conv_structure(sga: SpacegroupAnalyzer) -> tuple[Structure, Space
     SGN 216).
     """
     possible_conv_structs_and_sgas = []
-    for _i in range(4):
+    for _i in range(3):
         struct = sga.get_conventional_standard_structure()
         possible_conv_structs_and_sgas.append((struct, sga))
         sga = get_sga(sga.get_primitive_standard_structure(), symprec=sga._symprec)
@@ -2115,7 +2350,7 @@ def get_spglib_conv_structure(sga: SpacegroupAnalyzer) -> tuple[Structure, Space
 
 def get_BCS_conventional_structure(
     structure: Structure, pbar: tqdm | None = None, return_wyckoff_dict: bool = False
-) -> tuple[Structure, np.ndarray] | tuple[Structure, np.ndarray, dict[str, np.ndarray]]:
+) -> tuple[Structure, list[int]] | tuple[Structure, list[int], dict[str, list[list[Expr]]]]:
     """
     Get the conventional crystal structure of the input structure, according to
     the Bilbao Crystallographic Server (BCS) definition.
@@ -2125,8 +2360,8 @@ def get_BCS_conventional_structure(
     structure definition to the BCS definition.
 
     Args:
-        structure (Structure):
-            Structure for which to get the corresponding BCS conventional
+        structure (|Structure|):
+            |Structure| for which to get the corresponding BCS conventional
             crystal structure.
         pbar (ProgressBar):
             ``tqdm`` progress bar object, to update progress. Default is
@@ -2182,6 +2417,7 @@ def get_BCS_conventional_structure(
     bcs_conv_structure = get_clean_structure(
         swap_axes(conventional_structure, lattice_vec_swap_array), niggli_reduce=False
     )
+    assert isinstance(bcs_conv_structure, Structure)  # return_T = False
 
     if return_wyckoff_dict:
         return bcs_conv_structure, lattice_vec_swap_array, wyckoff_label_dict
@@ -2198,7 +2434,7 @@ def get_conv_cell_site(defect_entry: DefectEntry) -> PeriodicSite | None:
     conventional structure definition.
 
     Args:
-        defect_entry: ``DefectEntry`` object.
+        defect_entry: |DefectEntry| object.
 
     Returns:
         PeriodicSite | None:
@@ -2214,50 +2450,40 @@ def get_conv_cell_site(defect_entry: DefectEntry) -> PeriodicSite | None:
 
     sga = get_sga(bulk_prim_structure)
     # convert to match sga primitive structure first:
-    sm = StructureMatcher(primitive_cell=False, ignored_species=["X"], comparator=ElementComparator())
     sga_prim_struct = sga.get_primitive_standard_structure()
-    s2_like_s1 = sm.get_s2_like_s1(sga_prim_struct, prim_struct_with_X)
-    if not s2_like_s1:
+    prim_struct_with_X_like_sga_prim = orient_s2_like_s1(
+        sga_prim_struct,
+        prim_struct_with_X,
+        primitive_cell=False,
+        ignored_species=["X"],
+        comparator=ElementComparator(),
+    )
+    if not prim_struct_with_X_like_sga_prim:
         warnings.warn(
-            "The transformation from the DefectEntry primitive cell to the spglib primitive "
-            "cell could not be determined, and so the corresponding conventional cell site "
-            "cannot be identified."
+            "The transformation from the DefectEntry primitive cell to the spglib primitive cell could "
+            "not be determined, and so the corresponding conventional cell site cannot be identified."
         )
         return None
-    s2_really_like_s1 = Structure.from_sites(
-        [  # sometimes this get_s2_like_s1 doesn't work properly due to different (but equivalent) lattice
-            PeriodicSite(  # vectors (e.g. a=(010) instead of (100) etc.), so do this to be sure
-                site.specie,
-                site.frac_coords,
-                sga_prim_struct.lattice,
-                to_unit_cell=True,
-            )
-            for site in s2_like_s1.sites
-        ]
-    )
 
-    conv_struct_with_X = s2_really_like_s1 * np.linalg.inv(
+    conv_struct_with_X = prim_struct_with_X_like_sga_prim * np.linalg.inv(
         sga.get_conventional_to_primitive_transformation_matrix()
     )
 
     # convert to match defect_entry conventional structure definition
     assert defect_entry.conventional_structure is not None
-    s2_like_s1 = sm.get_s2_like_s1(defect_entry.conventional_structure, conv_struct_with_X)
-    s2_really_like_s1 = Structure.from_sites(
-        [  # sometimes this get_s2_like_s1 doesn't work properly due to different (but equivalent) lattice
-            PeriodicSite(  # vectors (e.g. a=(010) instead of (100) etc.), so do this to be sure
-                site.specie,
-                site.frac_coords,
-                defect_entry.conventional_structure.lattice,
-                to_unit_cell=True,
-            )
-            for site in s2_like_s1.sites
-        ]
+    conv_struct_with_X_like_defect_entry_conv = orient_s2_like_s1(
+        defect_entry.conventional_structure,
+        conv_struct_with_X,
+        primitive_cell=False,
+        ignored_species=["X"],
+        comparator=ElementComparator(),
     )
 
-    conv_cell_site = next(site for site in s2_really_like_s1.sites if site.specie.symbol == "X")
+    conv_cell_site = next(
+        site for site in conv_struct_with_X_like_defect_entry_conv.sites if site.specie.symbol == "X"
+    )
     # site choice doesn't matter so much here, as we later get the equivalent coordinates using the
-    # Wyckoff dict and choose the conventional site based on that anyway (in the DefectsGenerator
+    # Wyckoff dict and choose the conventional site based on that anyway (in the ``DefectsGenerator``
     # initialisation)
     conv_cell_site.to_unit_cell()
     conv_cell_site.frac_coords = _vectorized_custom_round(conv_cell_site.frac_coords)
@@ -2373,7 +2599,6 @@ def get_wyckoff_label_and_equiv_coord_list(
 
         Returns the matching array from the list.
         """
-        x, y, z = symbols("x y z")
         variable_dicts = [{}]  # list of dicts for x,y,z
 
         for sympy_array in coord_list:
@@ -2450,9 +2675,8 @@ def get_wyckoff_label_and_equiv_coord_list(
                     expr_value = np.mod(float(expr_value), 1)  # wrap to 0-1 (i.e. to unit cell)
 
                 except TypeError:
-                    # Assign the expression the value of the corresponding coordinate, and solve
-                    # for the new variable
-                    # first, special cases with two possible solutions due to PBC:
+                    # Assign the expression the value of the corresponding coordinate, and solve for the
+                    # new variable first, special cases with two possible solutions due to PBC:
                     if sympy_expr == cached_simplify("-2*x"):
                         add_new_variable_dict("1+", sympy_expr, coord, temp_dict, variable_dicts)
                     elif sympy_expr == cached_simplify("2*x"):
@@ -2462,16 +2686,11 @@ def get_wyckoff_label_and_equiv_coord_list(
                         sympy_expr, coord, temp_dict
                     )  # solve for new variable
 
-                # Check if the evaluated expression matches the corresponding coordinate
-                if not np.isclose(
-                    np.mod(float(coord), 1),  # wrap to 0-1 (i.e. to unit cell)
-                    np.mod(float(expr_value), 1),
-                    atol=0.003,
-                ) and not np.isclose(
-                    np.mod(float(coord), 1) - 1,  # wrap to 0-1 (i.e. to unit cell)
-                    np.mod(float(expr_value), 1),
-                    atol=0.003,
-                ):
+                # Check if the evaluated expression matches the corresponding coordinate, under periodic
+                # wrapping (i.e. modulo 1, to the unit cell); scalar comparisons matching
+                # ``np.isclose(..., atol=3e-3)``, but avoiding per-call overhead:
+                diff = float(coord) - float(expr_value)
+                if abs(diff - round(diff)) > 3e-3:
                     match = False
                     break
 
@@ -2492,44 +2711,30 @@ def get_wyckoff_label_and_equiv_coord_list(
 def _compare_wyckoffs(wyckoff_symbols, conv_struct, wyckoff_dict):
     """
     Compare the Wyckoff labels of a conventional structure to a list of Wyckoff
-    labels.
+    labels, allowing for either conventional cell definition (``spglib`` /
+    Bilbao) -- and thus Wyckoff multiplicities -- being an integer multiple
+    (up to 4x) of the other.
     """
 
-    def _multiply_wyckoffs(wyckoff_labels, n=2):
-        return [str(n * int(wyckoff[:-1])) + wyckoff[-1] for wyckoff in wyckoff_labels]
+    def _multiply_wyckoff(wyckoff, n):
+        return f"{n * int(wyckoff[:-1])}{wyckoff[-1]}"
 
-    wyckoff_symbol_lists = [_multiply_wyckoffs(wyckoff_symbols, n=n) for n in range(1, 5)]  # up to 4x
+    symbol_set = set(wyckoff_symbols)
+    multiplied_symbols = [{_multiply_wyckoff(w, n) for w in wyckoff_symbols} for n in range(1, 5)]  # <=4x
     doped_wyckoffs = []
 
     for site in conv_struct:
-        wyckoff_label, equiv_coords = get_wyckoff_label_and_equiv_coord_list(
+        wyckoff_label, _equiv_coords = get_wyckoff_label_and_equiv_coord_list(
             conv_cell_site=site, wyckoff_dict=wyckoff_dict
         )
-        if all(
-            # allow for sga conventional cell (and thus wyckoffs) being a multiple of BCS conventional cell
-            wyckoff_label not in wyckoff_symbol_list
-            for wyckoff_symbol_list in wyckoff_symbol_lists
-        ) and all(
-            # allow for BCS conv cell (and thus wyckoffs) being a multiple of sga conv cell (allow it fam)
-            multiplied_wyckoff_symbol not in wyckoff_symbols
-            for multiplied_wyckoff_symbol in [
-                _multiply_wyckoffs([wyckoff_label], n=n)[0] for n in range(1, 5)  # up to 4x
-            ]
+        if not any(wyckoff_label in symbols for symbols in multiplied_symbols) and not any(
+            _multiply_wyckoff(wyckoff_label, n) in symbol_set for n in range(1, 5)
         ):
             return False  # break on first non-match
         doped_wyckoffs.append(wyckoff_label)
 
-    return any(
-        # allow for sga conventional cell (and thus wyckoffs) being a multiple of BCS conventional cell
-        set(i) == set(doped_wyckoffs)
-        for i in wyckoff_symbol_lists
-    ) or any(
-        set(i) == set(wyckoff_symbols)
-        for i in [
-            # allow for BCS conv cell (and thus wyckoffs) being a multiple of sga conv cell (allow it fam)
-            _multiply_wyckoffs(doped_wyckoffs, n=n)
-            for n in range(1, 5)  # up to 4x
-        ]
+    return any(symbols == set(doped_wyckoffs) for symbols in multiplied_symbols) or any(
+        {_multiply_wyckoff(w, n) for w in doped_wyckoffs} == symbol_set for n in range(1, 5)
     )  # False if no complete match, True otherwise
 
 
@@ -2587,15 +2792,14 @@ def _get_wyckoff_datafile():
 
 def _skip_to_spacegroup(f, spacegroup, setting=None):
     """
-    Read lines from f until a blank line is encountered.
+    Read lines from ``f`` until a blank line is encountered.
     """
     name = str(spacegroup) if setting is None else f"{spacegroup!s}-{setting}"
     while True:
         line = f.readline()
         if not line:
             raise ValueError(
-                f"Invalid spacegroup {spacegroup} with setting: {setting}. Not found in the Wyckoff "
-                f"database!"
+                f"Invalid spacegroup {spacegroup}, setting: {setting}. Not found in the Wyckoff database!"
             )
         if line.startswith(name):
             break
@@ -2608,54 +2812,945 @@ def point_symmetry_from_defect(
     **kwargs,
 ) -> str:
     """
-    Get the defect site point symmetry from a `Defect` object.
+    Get the defect site point symmetry from a |Defect| object.
 
     Note that this is intended only to be used for unrelaxed, as-generated
-    ``Defect`` objects (rather than parsed defects).
+    |Defect| objects (rather than parsed defects).
 
     Args:
-        defect (Defect): ``Defect`` object.
+        defect (|Defect|): |Defect| object.
         symprec (float):
             Symmetry precision to use for determining symmetry operations and
-            thus point symmetries. Default is 0.01. If
-            ``fixed_symprec_and_dist_tol_factor`` is ``False`` (default), this
-            value will be automatically adjusted (up to 10x, down to 0.1x)
-            until the identified equivalent sites from ``spglib`` have
-            consistent point group symmetries. Setting ``verbose`` to ``True``
-            will print information on the trialled ``symprec`` (and
-            ``dist_tol_factor`` values).
+            thus point symmetries. Default is 0.01.
         **kwargs:
             Additional keyword arguments to pass to ``get_all_equiv_sites``,
-            such as ``dist_tol_factor``, ``fixed_symprec_and_dist_tol_factor``,
-            and ``verbose``.
+            such as ``dist_tol_factor``.
 
     Returns:
         str: Defect point symmetry.
     """
     try:
-        point_symm = point_symmetry_from_site(
+        return point_symmetry_from_site(
             defect.site,
             defect.structure,
             symprec=symprec,
             **kwargs,
         )
-        if point_symm is not None:
-            return point_symm
-
+    except (ValueError, KeyError):
+        # symm_ops approach failed (e.g. spglib symmetry determination failure (``ValueError``), or
+        # unrecognised Hermann-Mauguin symbol (``KeyError``)); use diagonal defect supercell approach:
         warnings.warn(
             "Defect point symmetry could not be determined from the standard approach. Falling back "
             "to supercell generation approach (which can be less efficient)."
         )
-        raise ValueError("Defect point symmetry could not be determined from the standard approach.")
-
-    except ValueError:  # symm_ops approach failed, just use diagonal defect supercell approach:
         defect_diagonal_supercell = defect.get_supercell_structure(
             sc_mat=np.array([[2, 0, 0], [0, 2, 0], [0, 0, 2]]),
             dummy_species="X",
         )  # create defect supercell, which is a diagonal expansion of the unit cell so that the defect
         # periodic image retains the unit cell symmetry, in order not to affect the point group symmetry
-        sga = get_sga(defect_diagonal_supercell, symprec=symprec)
-        return schoenflies_from_hermann(sga.get_point_group_symbol())
+        return schoenflies_from_structure(defect_diagonal_supercell, symprec=symprec)
+
+
+def _extract_defect_cluster(
+    structure: Structure, centre_cart: np.ndarray, radius: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Extract the atoms within ``radius`` of ``centre_cart`` in ``structure``
+    (PBC-aware), returning their Cartesian coordinates `relative` to
+    ``centre_cart``, and their element symbols.
+
+    Args:
+        structure (|Structure|):
+            The structure to extract the local atomic cluster from.
+        centre_cart (np.ndarray):
+            Cartesian coordinates of the extraction sphere centre.
+        radius (float):
+            Radius (in Å) of the extraction sphere.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]:
+            ``(N, 3)`` array of atomic Cartesian coordinates relative to
+            ``centre_cart``, and ``(N,)`` array of their element symbols.
+    """
+    # Note: We could instead work with ``pymatgen`` ``Site``/``Molecule`` objects here and in the local
+    # symmetry functions, to simplify some of the API, but this would incur significant overhead from many
+    # property accesses / array unpacking (e.g. Site.specie -> Composition init), so avoided for now.
+    sites = structure.get_sites_in_sphere(centre_cart, radius)
+    coords = np.array([site.coords for site in sites]).reshape(-1, 3) - centre_cart
+    species = np.array([site.specie.symbol for site in sites])
+    return coords, species
+
+
+def _matching_rot_index(
+    rotations: Sequence[np.ndarray], rotation: np.ndarray, rot_tol: float = 0.3
+) -> int | None:
+    """
+    Index of the first rotation matrix in ``rotations`` matching ``rotation``
+    within ``rot_tol`` (Frobenius norm), else ``None``.
+
+    Distinct crystallographic point operations differ by >= ~1.41 in Frobenius
+    norm (rotation angles differ by >= 60°), so tolerance-based matching is
+    robust for both exact and noisy (refined) operations.
+    """
+    if not len(rotations):
+        return None
+    diffs = np.asarray(rotations) - rotation  # vectorised over all rotations at once
+    sq_dists = np.einsum("ijk,ijk->i", diffs, diffs)  # squared Frobenius norms
+    matches = np.flatnonzero(sq_dists < rot_tol**2)
+    return int(matches[0]) if len(matches) else None
+
+
+def _bulk_cartesian_rotations(bulk_structure: Structure, symprec: float = 0.01) -> list[np.ndarray]:
+    """
+    Returns the unique rotation operations of the bulk crystal in the Cartesian
+    frame, determined from its primitive cell with ``spglib`` (which preserves
+    the Cartesian orientation).
+    """
+    cell = (
+        bulk_structure.lattice.matrix,
+        bulk_structure.frac_coords,
+        [site.specie.Z for site in bulk_structure],
+    )
+    # get primitive cell, but with no reorientation of the Cartesian frame (``no_idealize=True`` is crucial
+    # here (keeps original Cartesian orientation), and so we can't use ``get_sga`` directly:
+    primitive_cell = None
+    with contextlib.suppress(*_SPGLIB_ERRORS):  # spglib failure -> None
+        primitive_cell = spglib.standardize_cell(
+            cell, to_primitive=True, no_idealize=True, symprec=symprec
+        )
+    if primitive_cell is not None:  # otherwise spglib failure; use the input cell directly
+        bulk_structure = Structure(
+            Lattice(primitive_cell[0]),
+            species=list(primitive_cell[2]),
+            coords=primitive_cell[1],
+        )
+
+    cart_rotations: list[np.ndarray] = [np.eye(3)]
+    try:  # get Cartesian rotations (symmetry operations) from the bulk structure:
+        ops = get_sga(bulk_structure, symprec=symprec).get_symmetry_operations(cartesian=True)
+    except SymmetryUndeterminedError:  # spglib failure; no candidate cart_rotations beyond identity
+        return cart_rotations
+
+    for op in ops:
+        if _matching_rot_index(cart_rotations, op.rotation_matrix) is None:
+            cart_rotations.append(op.rotation_matrix)
+    return cart_rotations
+
+
+def _candidate_rotations_from_cluster(
+    coords: np.ndarray,
+    species: np.ndarray,
+    dists: np.ndarray | None = None,
+    symprec: float = 0.1,
+    t_max: float = 3.0,
+    min_leg: float = 1.5,
+    min_sin: float = 0.4,
+) -> list[np.ndarray]:
+    """
+    Candidate (im)proper symmetry-preserving rotations generated directly from
+    the local geometry of an input atomic cluster.
+
+    Any true local isometry must map a chosen "anchor triple" of atoms onto
+    some same-species, distance-preserving image triple. Enumerating those
+    correspondences therefore yields the maximal candidate set -- inferred
+    from the cluster geometry itself (in its given Cartesian frame, relative
+    to the centre), rather than from a fixed menu of assumed crystallographic
+    axes / orientations.
+
+    Algorithm:
+
+    1. Choose the anchor triple: the atom nearest the centre, plus the two
+       next-nearest atoms that form a well-conditioned (non-degenerate)
+       triangle with it.
+    2. Build a right-handed orthonormal frame ``F_a`` from the anchor triple.
+    3. For each anchor atom, collect same-species image candidates whose
+       distance from the centre ``|x|`` exceeds the anchor's by no more than
+       ``t_max + symprec`` (rotations preserve ``|x|``, so partners cannot lie
+       much farther out once a translation of size ``<= t_max`` is allowed).
+    4. Enumerate image triples ``(j0, j1, j2)``, pruning any whose pairwise
+       separations do not match the anchor's (within ``2 * symprec``).
+    5. For each surviving triple, build another right-handed orthonormal frame
+       ``F_b`` and take the proper rotation ``R = F_b @ F_a^{-1}``, plus its
+       improper (reflected) counterpart; deduplicate within a loose rotation
+       tolerance.
+
+    False candidates are rejected downstream by the residual test in
+    ``local_point_symmetry``, and noisy true candidates are refined by
+    orthogonal Procrustes fitting (``_refine_symm_op``).
+
+    Args:
+        coords (np.ndarray):
+            ``(N, 3)`` Cartesian coordinates of the local atomic cluster,
+            relative to the (rough) defect centre.
+        species (np.ndarray):
+            ``(N,)`` element symbols of the local atomic cluster.
+        dists (np.ndarray | None):
+            ``(N,)`` distances of each atom from the (rough) defect centre.
+            If ``None`` or empty (default), recomputed from ``coords``.
+        symprec (float):
+            Distance tolerance (in Å), as in ``local_point_symmetry``.
+            Default is 0.1 Å.
+        t_max (float):
+            Maximum allowed translation magnitude (in Å) for a local isometry
+            ``x -> R @ x + t``. Needed because ``coords`` are relative to a
+            *rough* defect centre that may be offset from the true point-group
+            centre; that offset appears as nonzero ``t``, so image partners can
+            sit up to ``~t_max`` farther from the origin than their anchors.
+            Used to prune same-species image candidates;
+            ``dists[j] <= dists[anchor] + t_max + symprec``. If the origin
+            were exact, ``t_max`` could be ~0 (noise covered by ``symprec``).
+            Set by ``local_point_symmetry`` to its candidate translation bound.
+            Default is 3.0 Å.
+        min_leg (float):
+            Minimum anchor-triangle leg length (in Å), ensuring a
+            well-conditioned (non-degenerate) anchor triple. Default is 1.5 Å.
+        min_sin (float):
+            Minimum sine of the anchor-triangle apex angle, ensuring a
+            well-conditioned (non-degenerate) anchor triple. Default is 0.4.
+
+    Returns:
+        list[np.ndarray]:
+            Candidate (im)proper rotation matrices (always includes the
+            identity).
+    """
+    dists = np.linalg.norm(coords, axis=1) if dists is None or len(dists) == 0 else dists
+
+    # anchor-triple selection: nearest atom to the centre, plus two more forming a well-conditioned
+    # (non-degenerate) triangle:
+    order = np.argsort(dists)  # sort by distance from the centre
+    anchor_idxs = [int(order[0])]  # anchor triple: atom nearest the centre first
+    for idx in order[1:]:
+        vec = coords[idx] - coords[anchor_idxs[0]]  # vector from anchor to current site
+        candidate_leg_length = np.linalg.norm(vec)
+        if candidate_leg_length < min_leg:
+            continue  # too short -> not a valid leg
+
+        if len(anchor_idxs) == 1:  # first leg -> add to anchor triple
+            anchor_idxs.append(int(idx))
+        else:  # check against other two sites; non-degenerate triangle matching constraints?
+            leg_1 = coords[anchor_idxs[1]] - coords[anchor_idxs[0]]
+            # |a x b|/(|a||b|) = sin(θ); reject near-collinear triples:
+            sin_theta = np.linalg.norm(np.cross(leg_1 / np.linalg.norm(leg_1), vec / candidate_leg_length))
+            if sin_theta > min_sin:
+                anchor_idxs.append(int(idx))
+                break  # valid anchor triple completed
+
+    if len(anchor_idxs) < 3:  # degenerate cluster geometry; no rotations determinable
+        return [np.eye(3)]
+
+    def orthonormal_frame(p0, p1, p2):  # orthonormal frame from non-degenerate triple
+        e1 = p1 - p0
+        e1 = e1 / np.linalg.norm(e1)  # unit vector along leg 1
+        e2 = p2 - p0
+        # Gram-Schmidt: subtract leg 2's component along e1, leaving its perpendicular part:
+        e2 = e2 - (e2 @ e1) * e1
+        e2 = e2 / np.linalg.norm(e2)  # unit vector perpendicular to e1, maximally-aligned with leg 2:
+        # cross product gives third vector for right-handed orthonormal frame:
+        return np.array([e1, e2, np.cross(e1, e2)]).T
+
+    anchor_coords = coords[anchor_idxs]
+    anchor_pair_dists = {
+        (i, j): np.linalg.norm(anchor_coords[i] - anchor_coords[j]) for i, j in combinations(range(3), 2)
+    }  # all pairs of the anchor triple
+    pair_tol = 2 * symprec  # atoms each matched within symprec -> pair distances within 2*symprec
+    frame_a_inv = orthonormal_frame(*anchor_coords).T  # orthogonal, so inverse = transpose
+    reflection = np.diag([1.0, 1.0, -1.0])
+    # candidate image atoms for each anchor: same species, and no more than ``t_max + noise`` farther from
+    # the centre than the anchor (rotations preserve distance-to-centre |x|, so a translation of size <=
+    # t_max can shift image distances by at most that much):
+    candidate_idxs = [
+        [
+            int(j)
+            for j in np.where(species == species[anchor_idxs[k]])[0]  # matching species
+            if dists[j] <= dists[anchor_idxs[k]] + t_max + symprec  # distance within tolerance range
+        ]
+        for k in range(3)  # for each atom in triple
+    ]
+    rotations: list[np.ndarray] = [np.eye(3)]
+    for j0 in candidate_idxs[0]:
+        for j1 in candidate_idxs[1]:
+            # pair-distance pruning: image pair must reproduce the anchor pair separation:
+            if abs(np.linalg.norm(coords[j1] - coords[j0]) - anchor_pair_dists[(0, 1)]) > pair_tol:
+                continue
+            for j2 in candidate_idxs[2]:
+                if (  # distances match tolerance range?
+                    abs(np.linalg.norm(coords[j2] - coords[j0]) - anchor_pair_dists[(0, 2)]) > pair_tol
+                    or abs(np.linalg.norm(coords[j2] - coords[j1]) - anchor_pair_dists[(1, 2)]) > pair_tol
+                ):
+                    continue
+                # surviving triple -> frame-matched rotation, plus its improper (reflected) variant:
+                frame_b = orthonormal_frame(coords[j0], coords[j1], coords[j2])
+                # F_b = R @ F_a; R = F_b @ F_a^-1:
+                # both frames are built right-handed (via the cross product), so frame matching alone
+                # always yields a proper rotation; composing with a reflection generates the improper
+                # counterpart (mirror/S_n/inversion) that maps the same triple correspondence:
+                for rotation in (frame_b @ frame_a_inv, frame_b @ reflection @ frame_a_inv):
+                    if _matching_rot_index(rotations, rotation, rot_tol=0.5) is None:  # don't duplicate
+                        rotations.append(rotation)
+    return rotations
+
+
+def _map_residual(
+    coords: np.ndarray,
+    species: np.ndarray,
+    trees: dict,
+    rotation: np.ndarray,
+    translation: np.ndarray,
+    radius: float,
+    symprec: float,
+) -> tuple[bool, float]:
+    """
+    Maximum nearest-neighbour residual (displacement) mapping test atoms with
+    ``x -> rotation @ x + translation``.
+
+    An atom is tested if and only if its predicted image lands within
+    ``radius - symprec`` of the centre, where its true partner (within
+    ``symprec``, if the operation is genuine) is guaranteed to be inside the
+    extracted local sphere -- so boundary truncation can never falsely reject
+    a true operation, while every observable atom image is still checked.
+
+    Args:
+        coords (np.ndarray):
+            ``(N, 3)`` Cartesian coordinates of the local atomic cluster,
+            relative to the (rough) defect centre.
+        species (np.ndarray):
+            ``(N,)`` element symbols of the local atomic cluster.
+        trees (dict):
+            Dict of per-species ``scipy`` ``KDTree`` objects, built on the
+            local cluster coordinates.
+        rotation (np.ndarray):
+            Candidate operation rotation matrix (Cartesian).
+        translation (np.ndarray):
+            Candidate operation translation vector (Cartesian).
+        radius (float):
+            Radius (in Å) of the local environment extraction sphere.
+        symprec (float):
+            Distance tolerance (in Å), as in ``local_point_symmetry``.
+
+    Returns:
+        tuple[bool, float]:
+            ``(accepted, max_residual)``: whether the operation was accepted,
+            and the maximum nearest-neighbour mapping residual (displacement)
+            in Å.
+    """
+    mapped = coords @ rotation.T + translation  # apply the candidate operation to all atoms
+
+    # only test atoms whose images land observably inside the sphere; ``coords`` are relative to centre:
+    mask = np.linalg.norm(mapped, axis=1) < radius - symprec  # mask for sites within radius - symprec
+    n_test, max_residual = int(mask.sum()), 0.0
+
+    if n_test < 4:  # rigid operation fully determined by 3 points; need 4 atoms to discriminate
+        return False, np.inf
+
+    # per-species nearest-neighbour residual, early exit on failure:
+    for _sp, _sp_mask, nn_dists, _nn_idxs in _mapped_species_matches(species, trees, mapped, mask):
+        max_residual = max(max_residual, nn_dists.max())
+        if max_residual > symprec:  # break early when maximum residual exceeds tolerance
+            return False, max_residual
+    return True, max_residual
+
+
+def _mapped_species_matches(
+    species: np.ndarray, trees: dict, mapped: np.ndarray, mask: np.ndarray
+) -> Iterable[tuple]:
+    """
+    Per-species nearest-neighbour queries for masked atom images, shared by
+    ``_map_residual`` and ``_refine_symm_op``.
+
+    A generator, so that ``_map_residual``'s early exit on residual failure
+    (important, as many candidate operations are tested) skips querying any
+    remaining species.
+
+    Args:
+        species (np.ndarray):
+            ``(N,)`` element symbols of the local atomic cluster.
+        trees (dict):
+            Dict of per-species ``scipy`` ``KDTree`` objects, built on cluster
+            coordinates (for nearest-neighbour queries).
+        mapped (np.ndarray):
+            ``(N, 3)`` Cartesian coordinates of cluster atoms under the
+            candidate operation (``coords @ rotation.T + translation``).
+        mask (np.ndarray):
+            ``(N,)`` boolean mask of atoms to test (e.g. those whose image
+            lands within the observable local sphere).
+
+    Yields:
+        tuple[str, np.ndarray, np.ndarray, np.ndarray]:
+            ``(species_symbol, species_mask, nn_dists, nn_idxs)`` for each
+            species with at least one tested atom; ``nn_dists``/``nn_idxs``
+            are the nearest same-species neighbour distances/indices for
+            the ``mapped[species_mask]`` atoms.
+    """
+    for species_symbol in sorted(set(species)):
+        species_mask = mask & (species == species_symbol)
+        if species_mask.any():  # at least one atom of this species to test
+            nn_dists, nn_idxs = trees[species_symbol].query(mapped[species_mask])  # NN queries, for mapped
+            yield species_symbol, species_mask, nn_dists, nn_idxs
+
+
+def _refine_symm_op(
+    coords: np.ndarray,
+    species: np.ndarray,
+    trees: dict,
+    species_coords: dict,
+    rotation: np.ndarray,
+    translation: np.ndarray,
+    radius: float,
+    symprec: float,
+    match_tol: float,
+    refine_rotation: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Refine a candidate ``(rotation, translation)`` operation against matched
+    atom pairs: mean-offset update of the translation, and optionally a full
+    Procrustes refit of the rotation (iterated; needed for noisy
+    geometry-derived candidate rotations from
+    ``_candidate_rotations_from_cluster``).
+
+    Algorithm:
+
+    1. Apply the current ``(R, t)`` to the cluster: ``x -> R @ x + t``.
+    2. Keep only images that land inside the observable local sphere
+       (outside it, partners may be missing from the truncated cluster).
+    3. Match each kept image to its nearest same-species atom (within
+       ``match_tol``); collect the corresponding source -> destination pairs.
+    4. If ``refine_rotation`` and >=3 pairs: solve the orthogonal Procrustes
+       problem for the best ``R`` aligning source -> destination pairs, then
+       set ``t`` from the centroids. Else: shift ``t`` by the mean residual of
+       the matched pairs (with ``R`` fixed).
+    5. If ``refine_rotation``, rematch and repeat (up to 3x): better ``R`` can
+       change which atoms pair, so one shot is often insufficient.
+    """
+    for _ in range(3 if refine_rotation else 1):  # rematch & refit when refining R; one-shot for t-only:
+        mapped = coords @ rotation.T + translation  # map atoms with the current candidate operation
+        mask = np.linalg.norm(mapped, axis=1) < radius - symprec  # only test images within local sphere
+        matched_src, matched_dst = [], []
+        # match mapped atoms to their nearest same-species partner:
+        for species_symbol, species_mask, nn_dists, nn_idxs in _mapped_species_matches(
+            species, trees, mapped, mask
+        ):
+            close = nn_dists < match_tol
+            if close.any():
+                matched_src.append(coords[species_mask][close])  # original positions
+                matched_dst.append(species_coords[species_symbol][nn_idxs[close]])  # matched partners
+        if not matched_src:
+            return rotation, translation  # no matches found, return current operation as-is
+
+        src, dst = np.concatenate(matched_src), np.concatenate(matched_dst)
+        if refine_rotation and len(src) >= 3:  # >=3 pairs needed for a 3D fit
+            # orthogonal Procrustes refinement: R = argmin_Q∈O(3) Σ‖Q @ (src_i - src̄) - (dst_i - dst̄)‖²
+            # via SVD of the cross-covariance; determinant also left unconstrained so mirrors / inversion
+            # refine naturally (-1 determinant) as well as proper rotations.
+            src_centroid, dst_centroid = src.mean(axis=0), dst.mean(axis=0)
+            U, _S, Vt = np.linalg.svd((src - src_centroid).T @ (dst - dst_centroid))
+            rotation = (U @ Vt).T  # orthogonal Procrustes solution (determinant unconstrained)
+            translation = dst_centroid - rotation @ src_centroid  # t that maps src̄ → dst̄ under R
+        else:  # translation-only update: mean matched-pair residual (R held fixed):
+            translation = translation + (dst - (src @ rotation.T + translation)).mean(axis=0)
+    return rotation, translation
+
+
+def _ops_profile(rotations: Iterable[np.ndarray]) -> tuple:
+    """
+    Basis-independent profile of a set of point operations: the sorted counts
+    of their ``(determinant, trace)`` values (which classify each operation
+    type: E, C2, C3, C4, C6, inversion, mirror, S3, S4, S6).
+
+    Args:
+        rotations (Iterable[np.ndarray]):
+            Iterable of (Cartesian) rotation matrices.
+
+    Returns:
+        tuple:
+            Sorted tuple of ``((det, trace), count)`` pairs. E.g. for the
+            Td point group (``-43m``, order 24):
+            ``(((-1, -1), 6), ((-1, 1), 6), ((1, -1), 3), ((1, 0), 8),
+            ((1, 3), 1))`` (6 S4, 6 sigma_d, 3 C2, 8 C3, 1 E operations).
+    """
+    counts: dict[tuple[int, int], int] = {}
+    for rotation in rotations:
+        key = (int(np.round(np.linalg.det(rotation))), int(np.round(np.trace(rotation))))
+        counts[key] = counts.get(key, 0) + 1
+    return tuple(sorted(counts.items()))
+
+
+@lru_cache(maxsize=1)
+def _pointgroup_profile_table() -> dict[tuple, str]:
+    """
+    Map from operation-type profile (``_ops_profile``) to Schoenflies point
+    group symbol, for the 32 crystallographic point groups.
+
+    The profiles are unique across all 32 point groups, so this provides basis-
+    independent point group identification from any closed set of (Cartesian)
+    point operation matrices.
+
+    Cached so lazily-generated only once.
+    """
+    return {
+        _ops_profile([op.rotation_matrix for op in PointGroup(herm_symbol).symmetry_ops]): sch_symbol
+        for sch_symbol, herm_symbol in _SCH_to_HERM.items()
+    }
+
+
+def _schoenflies_from_cartesian_ops(rotations: Sequence[np.ndarray]) -> str:
+    """
+    Schoenflies point group symbol for a closed set of (possibly noisy)
+    Cartesian point operation matrices.
+    """
+    symbol = _pointgroup_profile_table().get(_ops_profile(rotations))
+    if symbol is None:  # cannot occur for a closed group of crystallographic operations
+        warnings.warn(
+            "The determined local symmetry operations do not correspond to a crystallographic point group "
+            "(possibly due to residual structural noise); returning C1 (no symmetry)."
+        )
+        return "C1"
+    return symbol
+
+
+def _defect_coords_from_structures(defect_supercell: Structure, bulk_supercell: Structure) -> np.ndarray:
+    """
+    Cartesian defect-site coordinates from bulk vs defect structure comparison.
+    """
+    from doped.parsing import defect_site_from_structures  # avoid circular import
+
+    site = defect_site_from_structures(defect_supercell, bulk_supercell, _parameter_order_warn=False)
+    assert isinstance(site, PeriodicSite)
+    return site.coords
+
+
+def local_point_symmetry(
+    defect_supercell: Structure,
+    bulk_supercell: Structure | None = None,
+    defect_frac_coords: ArrayLike | None = None,
+    symprec: float = 0.1,
+    centre_error_range: float | None = None,
+    bulk_symprec: float = 0.01,
+    radius: float | None = None,
+    verbose: bool = False,
+    _first_pass: bool = True,
+) -> tuple[str, list[tuple[np.ndarray, np.ndarray]], dict]:
+    r"""
+    Determine the point symmetry of the local environment around a defect (or
+    other local perturbation) in a (supercell) structure, by direct isometry
+    analysis of the `local` defect environment -- rather than global symmetry
+    analysis with ``spglib``.
+
+    Symmetry analysis of relaxed defect supercells with global space-group
+    tools (e.g. ``spglib``) fails for `periodicity-breaking` supercells (i.e.
+    supercells whose shape breaks translational symmetries of the host crystal,
+    making sites which are equivalent in the host crystal inequivalent under
+    the supercell's reduced translational symmetry). This function instead
+    analyses only the `local` defect environment (the atoms within half the
+    minimum periodic image distance of the defect centre), following the
+    algorithmic structure of ``spglib`` point symmetry analysis but adapted to
+    a finite cluster size:
+
+    1. Place a rough cluster centre at the defect site (``defect_frac_coords``;
+       else taken from ``defect_site_from_structures`` if ``bulk_supercell``
+       provided, or ``guess_defect_position`` without), and extract the local
+       atomic cluster with this centre point and a radius equal to half the
+       minimum periodic image distance.
+    2. Candidate rotations are taken as the host crystal's point operations
+       in the Cartesian frame (from the bulk primitive cell; independent of
+       supercell shape), or generated directly from the local atomic geometry
+       if no bulk reference is available.
+    3. For each candidate rotation ``R``, candidate translations are
+       enumerated from anchor-atom correspondences ``t = x_b - R @ x_a`` in the
+       local cluster -- as ``spglib`` does for space-group translations.
+    4. ``(R, t)`` is accepted if it maps every atom whose predicted image
+       lies within the local cluster onto a matching same-species atom within
+       ``symprec``, accounting for boundary truncation.
+    5. Group closure (i.e. combining any two operations gives another operation
+       in the group, required for any valid set of symmetry operations) is
+       enforced on the accepted operation set (dropping the worst-residual
+       operations until closed). The defect symmetry centre is then `derived`
+       from the accepted operations as their common fixed point (least-squares
+       fit), and point group identified from the fitted symmetry operations.
+
+    If not all candidate rotations were certified and this derived centre
+    differs appreciably (> ``symprec``) from the cluster centre used, and/or
+    beyond-coverage operations were certified (potentially suggesting a
+    misplaced centre), the analysis is re-run recentred on each such candidate
+    centre, keeping the result which certifies the most operations -- extending
+    the tolerance for imperfect defect/perturbation (cluster) centre positions.
+    `In the noise-free limit`, off-centre cluster placement can only spuriously
+    `lower` the certified symmetry; for borderline distortions of magnitude
+    ~``symprec``, however, a shifted placement can alter cluster membership
+    (test region) and flip the symmetry assignment in either direction (between
+    candidate centres for a given ``symprec``).
+
+    Args:
+        defect_supercell (|Structure|):
+            The defect (supercell) structure.
+        bulk_supercell (|Structure| | None):
+            The bulk (pristine, reference) supercell structure, if available.
+            If provided, candidate rotations are taken from the bulk crystal
+            symmetry (recommended; most robust) and the defect position (if not
+            provided) is determined from bulk vs defect structure comparison
+            (``defect_site_from_structures``). Otherwise, candidate operations
+            are generated directly from the atomic geometry about the (guessed)
+            defect position. Default is ``None``.
+        defect_frac_coords (ArrayLike | None):
+            Approximate fractional coordinates of the defect position in
+            ``defect_supercell``. Only used to place the cluster sphere for
+            symmetry analysis; the symmetry centre itself is derived from the
+            identified symmetry operations, with the analysis re-run recentred
+            on the derived centre when it differs appreciably from the input
+            (see above). The true centre must lie within
+            ~``centre_error_range`` of the input (see ``centre_error_range``)
+            to be recovered, with the recentring re-runs typically extending
+            this somewhat further. If ``None`` (default), the defect position
+            is taken from ``defect_site_from_structures`` when
+            ``bulk_supercell`` is provided, or ``guess_defect_position``
+            otherwise.
+        symprec (float):
+            Distance tolerance (in Å) for symmetry determination; an operation
+            is accepted if it maps each (locally observable) atomic position
+            onto a matching position within ``symprec`` (matching the role of
+            ``symprec`` in ``spglib`` and other ``doped`` symmetry functions;
+            here a strict Cartesian distance tolerance on the atom-mapping
+            residuals). Default is 0.1 Å (appropriate for relaxed structures
+            with residual structural noise; while ~0.01 Å is typically more
+            appropriate for unrelaxed/idealised/noise-free geometries).
+        centre_error_range (float | None):
+            Maximum expected error (in Å) in the rough defect centre placement.
+            Candidate operation translations ``t`` are bounded by
+            ``t_max = 2*centre_error_range + 2*symprec`` -- a centre error
+            ``d`` needs a fixing translation of up to ~``2*d``, while
+            anchor-derived translations of true operations carry up to
+            ~``2*symprec`` positional noise -- so the true centre must lie
+            within ~``centre_error_range`` of the input to be recovered in a
+            single pass (the recentring re-runs described above typically
+            extend this tolerance a bit further). A warning is issued when the
+            supercell is too small for noise-scale (``2*symprec``) translations
+            to satisfy first-coordination-shell coverage at the given
+            ``symprec``. If ``None`` (default), uses 1.5 Å, or 3.0 Å when the
+            defect position is taken from ``guess_defect_position`` (no bulk
+            reference and no ``defect_frac_coords``) to allow for a larger
+            potential error.
+        bulk_symprec (float):
+            Distance tolerance (in Å) for ``spglib`` symmetry analysis of the
+            (pristine) ``bulk_supercell``, used to generate the candidate
+            rotations for the local symmetry analysis. Unused if
+            ``bulk_supercell`` is ``None``. Default is 0.01 Å (the ``pymatgen``
+            / ``spglib`` default, appropriate for noise-free unrelaxed /
+            idealised structures).
+        radius (float | None):
+            Radius (in Å) of the local atomic cluster extracted around the
+            defect centre for symmetry analysis. If ``None`` (default), uses
+            half the minimum periodic image distance of ``defect_supercell``
+            (capped at 12 Å) -- the maximum radius free of periodic-image
+            artefacts. Smaller values can be used to restrict the analysis to
+            a more local environment, e.g. to obtain the local point symmetry
+            of an individual point defect within a (separated) defect complex.
+        verbose (bool):
+            If ``True``, prints diagnostic information on the local symmetry
+            analysis. Default is ``False``.
+
+    Returns:
+        tuple[str, list, dict]:
+            The Schoenflies point group symbol; the fitted symmetry operations
+            as ``(rotation_matrix, translation_vector)`` pairs (Cartesian, in
+            the frame of the extracted local cluster); and an info dict with
+            diagnostics:
+
+            - ``"centre_cart"``: the `derived` defect symmetry centre in
+              Cartesian coordinates;
+            - ``"cluster_centre_cart"``: the local cluster centre used for the
+              (final) analysis pass -- the input/determined defect position,
+              or the ops-derived centre of the first pass if recentred;
+            - ``"fixed_point_consistency"``: max deviation (Å) of the `derived`
+              centre from being a true fixed point of each fitted operation;
+            - ``"closed"``: whether the accepted operations formed a closed
+              group (before enforcement);
+            - ``"residuals"``: best mapping residual (displacement) per
+              candidate operation, allowing quantification of the separation
+              between accepted and rejected operations.
+            - ``"degenerate_cluster"``: whether the local cluster contained
+              too few atoms (< 4) to certify any symmetry operations (e.g. very
+              small supercells or sparse/vacuum-spaced structures), in which
+              case ``C1`` is returned here, and global ``spglib`` analysis of
+              the defect supercell is used instead by
+              |point_symmetry_from_defect_entry| (where determinable).
+            - ``"empty_cluster"``: whether the local cluster contained no atoms
+              besides the defect itself (e.g. adsorbates/defects in
+              vacuum-spaced low-dimensional structures), in which case ``C1``
+              is returned here, but nothing local can have relaxed/distorted
+              and so the (unrelaxed) bulk site symmetry is the appropriate
+              relaxed point symmetry (used automatically by
+              |point_symmetry_from_defect_entry|).
+    """
+    if radius is None:
+        radius = min(get_min_image_distance(defect_supercell) / 2, 12)  # cap at 12 Å for large supercells
+
+    # determine cluster centre:
+    # only needs to be accurate to ~centre_error_range, as it is just used to place the local cluster
+    # sphere; while the symmetry centre itself is then derived from the fitted symmetry operations (with
+    # a recentred re-run if it differs appreciably from the input)
+    if defect_frac_coords is not None:  # use the provided defect position
+        centre_cart = defect_supercell.lattice.get_cartesian_coords(defect_frac_coords)
+    elif bulk_supercell is not None:  # determine from bulk vs defect structure comparison
+        centre_cart = _defect_coords_from_structures(defect_supercell, bulk_supercell)
+    else:  # no bulk reference either; guess the defect position
+        from doped.parsing import guess_defect_position  # avoid circular import
+
+        centre_cart = guess_defect_position(defect_supercell)
+        if centre_error_range is None:
+            centre_error_range = 3.0  # default = 3.0 Å w/guessed position (larger error)
+
+    if centre_error_range is None:
+        centre_error_range = 1.5  # default = 1.5 Å, except w/``guess_defect_position``
+
+    coords, species = _extract_defect_cluster(defect_supercell, centre_cart, radius)
+    point_symmetry_info: dict = {
+        "closed": True,
+        "centre_cart": centre_cart,
+        "cluster_centre_cart": centre_cart,
+        "fixed_point_consistency": 0.0,
+        "residuals": [],
+        "degenerate_cluster": False,
+        "empty_cluster": False,
+    }
+    if len(coords) < 4:  # degenerate cluster; too few atoms to certify any symmetry -> C1
+        point_symmetry_info["degenerate_cluster"] = True
+        if len(coords) == 0 or not np.any(np.linalg.norm(coords, axis=1) > symprec):
+            # no atoms in the local environment (besides any defect atom at the centre itself; e.g.
+            # adsorbates/defects in vacuum-spaced low-dimensional structures), so nothing local can have
+            # relaxed/distorted, and the (relaxed) defect point symmetry is the unrelaxed (bulk) site
+            # symmetry -- flagged here for the ``relaxed=False`` fallback in
+            # ``point_symmetry_from_defect_entry``:
+            point_symmetry_info["empty_cluster"] = True
+            warnings.warn(
+                f"No atoms within the local symmetry analysis radius ({radius:.2f} Å) of the defect site "
+                f"(besides the defect itself), so the point symmetry cannot be determined from the local "
+                f"environment; returning C1. As nothing local can have relaxed/distorted in this case, "
+                f"the (unrelaxed) bulk site symmetry (``relaxed=False``) is the appropriate relaxed "
+                f"point symmetry -- used automatically when a bulk reference is available (e.g. in "
+                f"``point_symmetry_from_defect_entry`` / ``doped`` parsing)."
+            )
+        else:  # too few atoms to certify any symmetry operations, but atoms present may have
+            # relaxed/distorted (so the bulk site symmetry cannot just be assumed); flagged for global
+            # ``spglib`` fallback in ``point_symmetry_from_defect_entry``:
+            warnings.warn(
+                f"Only {len(coords)} atom(s) within the local symmetry analysis radius ({radius:.2f} Å) "
+                f"of the defect site; too few to certify any symmetry operations, so the point symmetry "
+                f"cannot be determined from the local environment; returning C1. Global symmetry analysis "
+                f"of the defect supercell (``spglib``) may be more appropriate here -- used automatically "
+                f"in ``point_symmetry_from_defect_entry`` / ``doped`` parsing (though note this can be "
+                f"affected by periodicity-breaking supercell shapes)."
+            )
+        return "C1", [(np.eye(3), np.zeros(3))], point_symmetry_info
+
+    dists = np.linalg.norm(coords, axis=1)  # distances from the cluster centre
+    unique_species = sorted(set(species))
+
+    # per-species coordinates and KD-trees, for the nearest-neighbour residual queries below:
+    species_coords = {sp: coords[species == sp] for sp in unique_species}  # cluster coordinates by species
+    trees = {sp: KDTree(species_coords[sp]) for sp in unique_species}
+
+    # candidate translation |t| bound: symmetry operation fixed point(s) must stay local (near the defect
+    # / cluster centre): a centre placement error of up to ``centre_error_range`` needs a fixing
+    # translation of up to ~2x that, plus anchor-derived translations can carry up to ~``2*symprec``...
+    t_max = 2 * centre_error_range + 2 * symprec  # ...positional noise
+
+    # coverage bound: for a certified operation to be `trusted` as `defect` symmetry (rather than possibly
+    # just symmetry of surrounding bulk-like regions), its test region ``(radius - |t| - 2*symprec)``
+    # should cover the defect's first coordination shell. Certified operations beyond this bound can
+    # indicate a (true) symmetry centre displaced from the current centre, or can reflect bulk-like
+    # regions, so the least-squares fixed-point fit of `all` certified operations (including these) is
+    # used as a candidate centre for recentring re-runs, but they are not returned directly:
+    non_centre_dists = dists[dists > 0.75]  # distances beyond the defect/cluster centre (site) itself
+    min_coordination_shell_distance = (
+        float(non_centre_dists.min()) if non_centre_dists.size else float(dists.min())
+    ) + 0.5  # just past the 1st coordination shell
+    t_cov = radius - 2 * symprec - min_coordination_shell_distance  # coverage bound
+    if t_cov < 2 * symprec:  # supercell too small for even noise-scale (``2*symprec``) translations to
+        # satisfy first-shell coverage at this symprec; floor the coverage bound there (rather than...
+        t_cov = 2 * symprec  # ...certifying nothing) and warn that the result may not be well-defined:
+        if _first_pass:  # warn once only (recentring re-runs share radius/symprec -> near-duplicates)
+            warnings.warn(
+                f"The supercell is too small for the defect local environment to be fully resolved in "
+                f"local symmetry analysis with symprec = {symprec} Å (local cluster radius {radius:.2f} Å "
+                f"vs first coordination shell distance ~{min_coordination_shell_distance - 0.5:.2f} Å), "
+                f"and so the determined point symmetry may not be well-defined at this symprec. Smaller "
+                f"symprec values and/or larger supercells are recommended for reliable symmetry "
+                f"determination in these cases."
+            )
+    match_tol = max(4 * symprec, 0.5)  # generous pair-matching radius for iterative refinement
+
+    # get the candidate rotations for local (defect/point) symmetry analysis, independent of the
+    # (supercell) shape, and thus immune to periodicity-breaking:
+    rotations = (  # either from triplet transformations in the cluster, or from the bulk primitive cell:
+        _candidate_rotations_from_cluster(coords, species, dists, symprec, t_max)
+        if bulk_supercell is None
+        else _bulk_cartesian_rotations(bulk_supercell, symprec=bulk_symprec)
+    )
+
+    # now determine candidate translations (t = x_b - R @ x_a); for this we use 'anchor atoms': the atom
+    # nearest the rough symmetry centre, of each species; a true symmetry operation must map each anchor
+    # onto an orbit partner (same-species atom in the cluster), so we enumerate anchor-partner
+    # correspondences before refining:
+    anchors = [(sp, species_coords[sp][np.argmin(dists[species == sp])]) for sp in unique_species]
+
+    kept: list[list] = []  # certified operations within the coverage bound, as [rotation, t, residual]
+    certified_beyond: list[list] = []  # certified beyond-coverage operations; centre re-fit evidence only
+    best_residuals: list[float] = []  # best residual per candidate rotation (diagnostics)
+
+    # shared cluster/tolerance args for repeated residual/refinement calls below:
+    refine_op = partial(
+        _refine_symm_op,
+        coords,
+        species,
+        trees,
+        species_coords,
+        radius=radius,
+        symprec=symprec,
+        match_tol=match_tol,
+    )
+    map_residual = partial(_map_residual, coords, species, trees, radius=radius, symprec=symprec)
+    for candidate_rotation in rotations:
+        # get candidate translations from anchor -> orbit-partner correspondences, deduped within 0.05 Å.
+        # t=0 always included (already for int/sub, but explicitly add for vacancies), separately to the
+        # anchor-derived translations (so that it doesn't replace near-zero anchor-derived translations;
+        # e.g. for a defect symmetry centre slightly displaced from the bulk-pinned / input position):
+        candidate_translations: list[np.ndarray] = [np.zeros(3)]
+        for anchor_species, species_anchor in anchors:
+            for translation in species_coords[anchor_species] - candidate_rotation @ species_anchor:
+                if np.linalg.norm(translation) <= t_max and not any(
+                    np.linalg.norm(translation - prev) < 0.05 for prev in candidate_translations[1:]
+                ):  # within t_max and not already in the anchor-derived translations (within 0.05 Å)
+                    candidate_translations.append(translation)
+
+        # determine translation with the best (minimum) residual (displacement):
+        best_residual = np.inf
+        for candidate_translation in candidate_translations:
+            rotation, translation = candidate_rotation, candidate_translation
+            if bulk_supercell is None:  # noisy geometry-derived rotation; refine before testing
+                rotation, translation = refine_op(rotation, translation, refine_rotation=True)
+
+            accepted, residual = map_residual(rotation, translation)
+            best_residual = min(best_residual, residual)
+            if accepted:  # keep the best-residual op per distinct rotation (Procrustes refinement may
+                # result in duplicate rotations), separately for coverage-satisfying/beyond-coverage:
+                target = kept if np.linalg.norm(translation) <= t_cov else certified_beyond
+                i_match = _matching_rot_index([op[0] for op in target], rotation)
+                if i_match is None:  # new rotation, so add it to the list
+                    target.append([rotation, translation, residual])
+                elif residual < target[i_match][2]:  # new best residual for this rotation; overwrite
+                    target[i_match] = [rotation, translation, residual]
+        best_residuals.append(best_residual)
+
+    # refine each ``kept`` operation's translation by the mean matched-pair offset (removes anchor noise);
+    # ``certified_beyond`` operations are left unrefined; only least-squares-averaged for candidate re-fit
+    for op in kept:
+        rotation, translation = refine_op(op[0], op[1])
+        accepted, residual = map_residual(rotation, translation)
+        if accepted and residual < op[2]:  # improved residual after refinement; overwrite list entries
+            op[:] = [rotation, translation, residual]
+
+    if _matching_rot_index([op[0] for op in kept], np.eye(3)) is None:
+        # identity not certifiable (degenerate local sphere); include it explicitly
+        kept.insert(0, [np.eye(3), np.zeros(3), 0.0])
+
+    # enforce group closure on the accepted (R, t) operations (spglib's analogue: shrink symprec and retry
+    # until the operations form a (closed) group); drop worst-residual ops until closed:
+    def _is_closed(ops: list[list], t_tol: float) -> bool:
+        """
+        Check that every pairwise product of ``ops`` matches a kept operation
+        (rotation within tolerance, translation within ``t_tol`` Å).
+        """
+        rotations_kept = [op[0] for op in ops]
+        return all(
+            (i_product := _matching_rot_index(rotations_kept, op1[0] @ op2[0])) is not None  # rotation
+            and np.linalg.norm(op1[0] @ op2[1] + op1[1] - ops[i_product][1]) < t_tol  # and translation
+            for op1 in ops
+            for op2 in ops
+        )
+
+    t_tol = max(0.3, 2 * symprec)
+    point_symmetry_info["closed"] = _is_closed(kept, t_tol)
+    while not _is_closed(kept, t_tol):
+        # ensure identity operation is not considered for removal:
+        removable = [i for i, op in enumerate(kept) if np.linalg.norm(op[0] - np.eye(3)) > 0.1]
+        if not removable:  # only (pseudo-)identity ops left (e.g. an uncertified pure translation in a
+            break  # translation-symmetric cluster); accept as-is rather than crash on ``max([])``
+        del kept[max(removable, key=lambda i: kept[i][2])]  # remove the operation with the worst residual
+
+    # the defect symmetry centre is _derived_ from the accepted operations, as their common fixed point
+    # (least squares fit); free directions (e.g. along rotation axes, within mirror planes) are pinned to
+    # the cluster centre by the small regularisation term:
+    def _fixed_point_offset(ops: list[list]) -> np.ndarray:
+        """
+        Common fixed point of ``ops`` (least squares fit), relative to the
+        cluster centre.
+        """
+        # each operation x -> R @ x + t fixes a point c where c = R @ c + t = I @ c;
+        # R @ c - I @ c = -t; (R - I) @ c = -t
+        lhs, rhs = 1e-6 * np.eye(3), np.zeros(3)  # regularisation term
+        for rotation, translation, _residual in ops:  # least squares fit:
+            displacement_matrix = rotation - np.eye(3)  # (R - I)
+            lhs += displacement_matrix.T @ displacement_matrix  # (R - I)^T @ (R - I)
+            rhs += displacement_matrix.T @ -translation  # (R - I)^T @ -t
+        return np.linalg.solve(lhs, rhs)  # solve for c
+
+    centre_offset = _fixed_point_offset(kept)
+    point_symmetry_info["centre_cart"] = centre_cart + centre_offset
+    point_symmetry_info["fixed_point_consistency"] = max(
+        np.linalg.norm((rotation - np.eye(3)) @ centre_offset + translation)
+        for rotation, translation, _residual in kept
+    )  # max deviation from fixed point
+    point_symmetry_info["residuals"] = sorted(best_residuals)
+
+    symbol = _schoenflies_from_cartesian_ops([op[0] for op in kept])
+    if verbose:
+        print(
+            f"Local symmetry analysis: radius {radius:.2f} Å, {len(coords)} atoms, {len(kept)} operations "
+            f"kept (initial group closure: {point_symmetry_info['closed']}), point group {symbol}, "
+            f"derived centre {np.round(point_symmetry_info['centre_cart'], 3)} (fixed-point consistency: "
+            f"{point_symmetry_info['fixed_point_consistency']:.3f} Å)."
+        )
+
+    # in the noise-free limit, an off-centre cluster placement can only spuriously `lower` the certified
+    # symmetry, so if not all candidate rotations were certified (or beyond-coverage operations were;
+    # suggesting a potential displaced symmetry centre), re-run once recentred on the ops-derived symmetry
+    # centre(s) (where they differ appreciably from the cluster centre used), keeping the highest-symmetry
+    # result. Note that for knife-edge cases (distortions of magnitude ``~symprec``), a shifted placement
+    # can instead certify `more` ops than the true centre (borderline ops slipping under tolerance), but
+    # expected to be rare in practice (and they are cases at the borderline of ``symprec`` anyway):
+    if _first_pass and (certified_beyond or len(kept) < len(rotations)):
+        raw_centres = [point_symmetry_info["centre_cart"]]  # ops-derived symmetry centre
+        if certified_beyond:  # fit common fixed point of `all` certified operations as another candidate
+            raw_centres.append(centre_cart + _fixed_point_offset(kept + certified_beyond))
+        candidate_centres: list[np.ndarray] = []
+        for candidate in raw_centres:
+            if np.linalg.norm(candidate - centre_cart) > symprec and not any(
+                np.linalg.norm(candidate - queued) < symprec for queued in candidate_centres
+            ):  # differs appreciably (> symprec) from the input and any already-queued candidate centre
+                candidate_centres.append(candidate)
+
+        best_result, best_result_warnings, best_n_ops = None, [], len(kept)
+        for candidate_centre in candidate_centres:
+            with warnings.catch_warnings(record=True) as retry_warnings:  # withhold candidate re-run...
+                retry_result = local_point_symmetry(  # ...warnings; only re-emitted if re-run is adopted:
+                    defect_supercell,
+                    bulk_supercell,
+                    defect_frac_coords=defect_supercell.lattice.get_fractional_coords(candidate_centre),
+                    symprec=symprec,
+                    centre_error_range=centre_error_range,
+                    bulk_symprec=bulk_symprec,
+                    radius=radius,
+                    verbose=verbose,
+                    _first_pass=False,
+                )
+            if len(retry_result[1]) > best_n_ops:  # more certified ops (higher symmetry) than the...
+                best_n_ops = len(retry_result[1])  # ...original result and any previous best candidate
+                best_result, best_result_warnings = retry_result, list(retry_warnings)
+        if best_result is not None:
+            for wm in best_result_warnings:  # re-emit the adopted re-run's warnings:
+                warnings.warn_explicit(wm.message, wm.category, wm.filename, wm.lineno, source=wm.source)
+            return best_result
+
+    return symbol, [(op[0], op[1]) for op in kept], point_symmetry_info
 
 
 def point_symmetry_from_defect_entry(
@@ -2663,495 +3758,332 @@ def point_symmetry_from_defect_entry(
     symprec: float | None = None,
     relaxed: bool = True,
     verbose: bool | None = None,
-    return_periodicity_breaking: bool = False,
     **kwargs,
-) -> str | tuple[str, bool]:
+) -> str:
     r"""
-    Get the defect site point symmetry from a ``DefectEntry`` object.
+    Get the defect site point symmetry from a |DefectEntry| object.
 
-    Note: If ``relaxed = True`` (default), then this tries to use the
-    ``defect_entry.defect_supercell`` to determine the site symmetry. This will
-    thus give the `relaxed` defect point symmetry if this is a ``DefectEntry``
-    created from parsed defect calculations. However, it should be noted that
-    this is not guaranteed to work in all cases; namely for non-diagonal
-    supercell expansions, or sometimes for non-scalar supercell expansion
-    matrices (e.g. a 2x1x2 expansion)(particularly with high-symmetry
-    materials) which can mess up the periodicity of the cell. ``doped`` tries
-    to automatically check if this is the case, and will warn you if so.
+    If ``relaxed = True`` (default), the point symmetry of the `relaxed` defect
+    structure (``defect_entry.defect_supercell``) is determined by local point
+    symmetry analysis of the defect environment; see ``local_point_symmetry``
+    for algorithm details. Unlike global space-group analysis of the defect
+    supercell (with e.g. ``spglib``), this local approach is insensitive to
+    periodicity-breaking supercell shapes (i.e. supercells whose shape breaks
+    translational symmetries of the host crystal -- as can occur with
+    non-diagonal supercell expansions), which otherwise prevent relaxed
+    defect point symmetry determination.
 
-    This can also be checked by using this function on your doped `generated`
-    defects:
+    When ``relaxed=True``, the local analysis cluster centre (see
+    ``local_point_symmetry``) and the derived defect point symmetry centre
+    (the common fixed point of the identified symmetry operations) are also
+    stored in ``defect_entry.calculation_metadata``, under the
+    ``"symmetry cluster centre"`` and ``"defect symmetry centre"`` keys, as
+    fractional coordinates of the defect supercell.
 
-    .. code-block:: python
+    If ``relaxed = False``, determines the site symmetry of the defect site
+    `in the unrelaxed bulk supercell` (i.e. the bulk site symmetry). This
+    corresponds to the point symmetry of ``DefectEntry.defect``, or
+    equivalently ``calculation_metadata["bulk_site"]``, which for
+    vacancies/substitutions is the symmetry of the corresponding bulk site,
+    while for interstitials it is the point symmetry of the `relaxed`
+    interstitial site when placed in the (unrelaxed) bulk structure.
 
-        from doped.generation import get_defect_name_from_entry
-        for defect_name, defect_entry in defect_gen.items():
-            print(defect_name,
-                  get_defect_name_from_entry(defect_entry, relaxed=False),
-                  get_defect_name_from_entry(defect_entry), "\n")
-
-    And if the point symmetries match in each case, then using this function on
-    your parsed `relaxed` ``DefectEntry`` objects should correctly determine
-    the final relaxed defect symmetry -- otherwise periodicity-breaking
-    prevents this.
-
-    If periodicity-breaking prevents auto-symmetry determination, you can
-    manually determine the relaxed defect and bulk-site point symmetries,
-    and/or orientational degeneracy, from visualising the structures (e.g.
-    using VESTA)(can use ``get_orientational_degeneracy`` to obtain the
-    corresponding orientational degeneracy factor for given defect/bulk-site
-    point symmetries) and setting the corresponding values in the
+    The bulk site and relaxed defect point symmetries can be used to compute
+    orientational degeneracy factors (with |get_orientational_degeneracy|),
+    which are used in the calculation of defect/carrier concentrations and
+    Fermi level behaviour (discussion in https://doi.org/10.1039/D2FD00043A,
+    https://doi.org/10.1039/D3CS00432E,
+    https://doi.org/10.1038/s41578-025-00879-y ...). The computed point
+    symmetries and corresponding orientational degeneracy factors can be
+    manually checked/edited via the
     ``calculation_metadata['relaxed point symmetry']/['bulk site symmetry']``
-    and/or ``degeneracy_factors['orientational degeneracy']`` attributes. Note
-    that the bulk-site point symmetry corresponds to that of
-    ``DefectEntry.defect``, or equivalently
-    ``calculation_metadata["bulk_site"]/["unrelaxed_defect_structure"]``, which
-    for vacancies/substitutions is the symmetry of the corresponding bulk site,
-    while for interstitials it is the point symmetry of the `final relaxed`
-    interstitial site when placed in the (unrelaxed) bulk structure. The
-    degeneracy factor is used in the calculation of defect/carrier
-    concentrations and Fermi level behaviour (discussion in
-    https://doi.org/10.1039/D2FD00043A, https://doi.org/10.1039/D3CS00432E,
-    https://doi.org/10.1038/s41578-025-00879-y...).
+    and ``degeneracy_factors['orientational degeneracy']`` attributes.
+
+    If the host (bulk) supercell itself contains symmetry-breaking features
+    (e.g. other defects), the local analysis can miss their effects when they
+    lie beyond the local analysis radius (spuriously `raising` the determined
+    point symmetry), and cannot detect emergent symmetry `increasing` (e.g.
+    rare cases with same-species defect pairs; spuriously `lowering` it).
+    In such cases (identified by the host supercell not folding to a smaller
+    primitive cell), ``doped`` automatically compares the local result to the
+    global site symmetry and the global point symmetry of the full (relaxed)
+    defect supercell -- valid here, as such host supercells are their own
+    primitive cells, and so no periodicity-breaking is possible -- and on any
+    disagreement throws a warning, sets the
+    ``"host symmetry breaking beyond local radius"`` key in
+    ``defect_entry.calculation_metadata``, and returns the global symmetry (the
+    crystal class of the defect supercell). To instead obtain the local point
+    symmetry in such cases (e.g. for a constituent point defect within a
+    complex), set ``radius`` explicitly (which skips this comparison/fallback).
 
     Args:
-        defect_entry (DefectEntry): ``DefectEntry`` object.
+        defect_entry (|DefectEntry|): |DefectEntry| object.
         symprec (float):
-            Symmetry precision to use for determining symmetry operations and
-            thus point symmetries with ``spglib``. Default is 0.01 for
-            unrelaxed structures, 0.1 for relaxed (to account for residual
-            structural noise, matching that used by the ``Materials Project``).
-            You may want to adjust for your system (e.g. if there are very
-            slight octahedral distortions etc.).
-            If ``fixed_symprec_and_dist_tol_factor`` is ``False`` (default),
-            this value will be automatically adjusted (up to 10x, down to 0.1x)
-            until the identified equivalent sites from ``spglib`` have
-            consistent point group symmetries. Setting ``verbose`` to ``True``
-            will print information on the trialled ``symprec`` (and
-            ``dist_tol_factor`` values).
+            Distance tolerance (in Å) for symmetry determination. As in
+            ``spglib``, an operation is considered a symmetry of the (local)
+            structure if it maps each (locally observable) atomic position
+            onto a matching position within ``symprec``. Default is 0.01 for
+            unrelaxed structures (``relaxed=False``; matching the
+            ``pymatgen``/``spglib`` default), and 0.1 for relaxed structures
+            (to account for residual structural noise, matching that used by
+            the ``Materials Project``). You may want to adjust for your
+            system (e.g. if there are very slight octahedral distortions
+            etc.).
         relaxed (bool):
             If ``False``, determines the site symmetry using the defect site
             `in the unrelaxed bulk supercell` (i.e. the bulk site symmetry),
-            otherwise tries to determine the point symmetry of the relaxed
-            defect in the defect supercell. Default is ``True``.
+            otherwise determines the point symmetry of the relaxed defect in
+            the defect supercell. Default is ``True``.
         verbose (bool):
-            If ``None`` (default) or ``True``, prints a warning if the
-            supercell is detected to break the crystal periodicity (and hence
-            not be able to return a reliable `relaxed` point symmetry).
-            ``True`` corresponds to higher verbosity, where information on
-            trialled ``symprec`` and ``dist_tol_factor`` values in equivalent
-            site generation is also printed. Default is ``None``.
-        return_periodicity_breaking (bool):
-            If ``True``, also returns a boolean specifying if the supercell has
-            been detected to break the crystal periodicity (and hence not be
-            able to return a reliable `relaxed` point symmetry) or not. Mainly
-            for internal ``doped`` usage. Default is ``False``.
+            If ``True``, prints diagnostic information on the local symmetry
+            analysis (when ``relaxed=True``; unused when ``relaxed=False``).
+            Default is ``None`` (no diagnostic output).
         **kwargs:
-            Additional keyword arguments to pass to ``get_all_equiv_sites``,
-            such as ``dist_tol_factor`` and
-            ``fixed_symprec_and_dist_tol_factor``.
+            Additional keyword arguments to pass to ``local_point_symmetry``
+            when ``relaxed=True`` (``centre_error_range``, ``bulk_symprec``),
+            or ``get_all_equiv_sites`` when ``relaxed=False`` (such as
+            ``dist_tol_factor``); kwargs not applicable to the chosen mode are
+            ignored.
 
     Returns:
-        str:
-            Defect point symmetry (and if
-            ``return_periodicity_breaking = True``, a boolean specifying if the
-            supercell has been detected to break the crystal periodicity).
+        str: Defect point symmetry (Schoenflies symbol).
     """
     if symprec is None:
         symprec = 0.1 if relaxed else 0.01  # relaxed structures likely have structural noise
         # May need to adjust symprec (e.g. for Ag2Se, symprec of 0.2 is too large as we have very
         # slight distortions present in the unrelaxed material).
-    periodicity_breaking_verbose = verbose is not False  # None/True -> True, False -> False
-    equiv_sites_verbose = verbose is True  # True -> True, None/False -> False
 
-    # from spglib docs: For atomic positions, roughly speaking, two position vectors x and x' in
-    # Cartesian coordinates are considered to be the same if |x' - x| < symprec. The angle distortion
-    # between basis vectors is converted to a length and compared with this distance tolerance.
-    # we _could_ do bulk-bond length dependent symprec, which seems like it would be physically
-    # reasonable (basically being a proxy accounting for larger structural/positional noise for same force
-    # noise in DFT supercell calcs), but from testing this didn't seem to really improve accuracy in
-    # general (e.g. for Sb2O5 split-interstitial seemed like >0.1 best, while <0.12 required for SrTiO3
-    # despite smaller bond length)
+    # split off ``local_point_symmetry`` (relaxed) kwargs from ``get_all_equiv_sites`` (unrelaxed)
+    # kwargs, so a shared kwargs dict can be used for both (e.g. from ``get_orientational_degeneracy``):
+    local_kwargs = {
+        k: kwargs.pop(k) for k in ("centre_error_range", "bulk_symprec", "radius") if k in kwargs
+    }
 
-    if not relaxed and defect_entry.defect.defect_type != DefectType.Interstitial:
-        # then easy, can just be taken from symmetry dataset of defect structure
+    if relaxed:
+        defect_supercell = _get_defect_supercell(defect_entry)
+        symbol, _ops, info = local_point_symmetry(
+            defect_supercell,
+            bulk_supercell=_get_bulk_supercell(defect_entry),
+            defect_frac_coords=_get_defect_supercell_frac_coords(defect_entry, relaxed=True),
+            symprec=symprec,
+            verbose=bool(verbose),
+            **local_kwargs,
+        )
+        for key, cart_coords in [
+            ("symmetry cluster centre", info["cluster_centre_cart"]),
+            ("defect symmetry centre", info["centre_cart"]),
+        ]:
+            defect_entry.calculation_metadata[key] = (
+                defect_supercell.lattice.get_fractional_coords(cart_coords) % 1
+            )
+        if info.get("empty_cluster"):  # no local environment to have relaxed/distorted (warned in
+            # ``local_point_symmetry``), so the relaxed point symmetry is the unrelaxed bulk site symmetry:
+            return point_symmetry_from_defect_entry(
+                defect_entry,
+                symprec=local_kwargs.get("bulk_symprec"),  # ``None`` -> 0.01 Å default
+                relaxed=False,
+                verbose=verbose,
+                **kwargs,
+            )
+        if info.get("degenerate_cluster"):  # too few local atoms to certify any symmetry (warned in
+            # ``local_point_symmetry``); fall back to global ``spglib`` analysis:
+            with contextlib.suppress(SymmetryUndeterminedError):  # else keep the local result
+                symbol = schoenflies_from_structure(defect_supercell, symprec=symprec)
+            return symbol
+
+        # for hosts which don't fold to a smaller primitive cell (e.g. defective host supercells), the
+        # local analysis can miss host symmetry-breaking beyond the local analysis radius, or emergent
+        # configuration symmetry, spuriously `raising` or `lowering` the determined symmetry respectively.
+        # So here we compare with the global site symmetry and the global point symmetry of the full defect
+        # supercell (the crystal class of its space group), warning and returning the latter on any
+        # disagreement -- valid here, as such host supercells are their own primitive cells and so no
+        # periodicity-breaking is possible. Skipped when ``radius`` is explicitly provided (deliberate
+        # local-only analysis, e.g. for constituent defects of complexes):
+        bulk_supercell = _get_bulk_supercell(defect_entry)
+        if (
+            "radius" not in local_kwargs  # no explicit local radius
+            and bulk_supercell is not None  # bulk_supercell reference available
+            and len(get_primitive_structure(bulk_supercell)) == len(bulk_supercell)  # no primitive folding
+        ):
+            bulk_site_symbol = point_symmetry_from_defect_entry(
+                defect_entry,
+                symprec=local_kwargs.get("bulk_symprec"),  # ``None`` -> 0.01 Å default
+                relaxed=False,
+                verbose=verbose,
+                **kwargs,
+            )
+            try:
+                global_symbol = schoenflies_from_structure(defect_supercell, symprec=symprec)
+            except SymmetryUndeterminedError:  # ``spglib`` failure; use (unrelaxed) global site...
+                global_symbol = bulk_site_symbol  # ...symmetry as the appropriate fallback
+            if not symbol == bulk_site_symbol == global_symbol:
+                defect_entry.calculation_metadata["host symmetry breaking beyond local radius"] = True
+                local_symmetry_radius = min(get_min_image_distance(defect_supercell) / 2, 12)
+                warnings.warn(
+                    f"For this defect entry, the locally-determined relaxed point symmetry is {symbol}, "
+                    f"while the global site symmetry of the defect position in the host supercell is "
+                    f"{bulk_site_symbol}, and the global point symmetry of the full defect supercell is "
+                    f"{global_symbol} -- indicating host symmetry-breaking features (e.g. other defects) "
+                    f"beyond the local symmetry analysis radius ({local_symmetry_radius:.2f} Å), and/or "
+                    f"emergent symmetry-increasing (e.g. same-species defect pairs). The global "
+                    f"configuration symmetry ({global_symbol}) is thus returned, as the most valid value."
+                )
+                return global_symbol
+        return symbol
+
+    if defect_entry.defect.defect_type != DefectType.Interstitial:  # take from symmetry dataset of bulk:
         symm_dataset = get_sga(defect_entry.defect.structure, symprec=symprec).get_symmetry_dataset()
         return schoenflies_from_hermann(
             symm_dataset.site_symmetry_symbols[defect_entry.defect.defect_site_index]
         )
 
-    supercell = _get_defect_supercell(defect_entry) if relaxed else _get_bulk_supercell(defect_entry)
-    supercell_sga = get_sga(supercell, symprec=symprec)
-
-    # For relaxed = True, often only works for relaxed defect structures if it is a scalar matrix
-    # supercell expansion of the primitive/conventional cell (otherwise can mess up the periodicity).
-    # Sometimes works even if not a scalar matrix for _low-symmetry_ systems (counter-intuitively),
-    # because then the breakdown in periodicity affects the defect site symmetry less. This can be
-    # checked by seeing if the site symmetry of the defect site in the unrelaxed structure is correctly
-    # guessed (in which case the supercell site symmetry is not messing up the symmetry detection),
-    # as shown in the docstrings. Here we test using the 'unrelaxed_defect_structure' in the DefectEntry
-    # calculation_metadata if present, which, if it gives the same result as relaxed=False, means that
-    # for this defect at least, there is no periodicity-breaking which is affecting the symmetry
-    # determination.
-    matching = True
-    if relaxed:
-        if unrelaxed_defect_structure := _get_unrelaxed_defect_structure(defect_entry):
-            matching = _check_relaxed_defect_symmetry_determination(
-                defect_entry,
-                unrelaxed_defect_structure=unrelaxed_defect_structure,
-                symprec=symprec,
-                verbose=periodicity_breaking_verbose,
-                equiv_sites_verbose=equiv_sites_verbose,
-                **kwargs,
-            )
-        else:
-            warnings.warn(
-                "`relaxed` was set to True (i.e. get _relaxed_ defect symmetry), but the "
-                "`calculation_metadata`/`bulk_entry.structure` attributes are not set for `DefectEntry`, "
-                "suggesting that this DefectEntry was not parsed from calculations using doped. This "
-                "means doped cannot automatically check if the supercell shape is breaking the cell "
-                "periodicity here or not (see docstring) -- the point symmetry groups are not guaranteed "
-                "to be correct here!"
-            )
-
-    _failed = False
-
-    spglib_point_group_symbol = None
-    if relaxed:
-        with contextlib.suppress(Exception):
-            spglib_point_group_symbol = schoenflies_from_hermann(supercell_sga.get_point_group_symbol())
-
-    if not relaxed or spglib_point_group_symbol is None:
-        defect_supercell_bulk_site_coords = _get_defect_supercell_frac_coords(
-            defect_entry, relaxed=relaxed
-        )
-        if defect_supercell_bulk_site_coords is not None:
-            try:
-                symm_dataset, unique_sites, symprec, _dist_tol_factor = (
-                    _get_symm_dataset_of_struct_with_all_equiv_sites(
-                        defect_supercell_bulk_site_coords,
-                        supercell,
-                        symprec=symprec,
-                        species=(
-                            defect_entry.defect.site.species_string
-                            if defect_entry.defect.defect_type == DefectType.Interstitial
-                            else "X"
-                        ),
-                        return_symprec_and_dist_tol_factor=True,
-                        verbose=equiv_sites_verbose,
-                        **kwargs,
-                    )
-                )
-
-                # Note:
-                # This code works to get the site symmetry of a defect site in a periodicity-breaking
-                # supercell, but only when the defect has not yet been relaxed. Still has the issue that
-                # once we have relaxation around the defect site in a periodicity-breaking supercell,
-                # then the (local) point symmetry cannot be easily determined as the whole supercell
-                # symmetry is broken. In future will try use stenciling to regenerate the structure in a
-                # non-periodicity-breaking cell, and then determine symmetry. Alternatively, could try some
-                # local structure analysis approach, but hacky...
-                # unique_sites = get_all_equiv_sites(  # defect site but bulk supercell
-                #     site.frac_coords, bulk_supercell,
-                # )
-                # sga_with_all_X = _get_sga_with_all_X(  # defect unique sites but bulk supercell
-                #     bulk_supercell, unique_sites, symprec=symprec
-                # )
-                # symm_dataset = sga_with_all_X.get_symmetry_dataset()
-            except AttributeError:
-                _failed = True
-
-        if defect_supercell_bulk_site_coords is None or _failed:
-            assert symprec is not None  # typing
-            point_group = point_symmetry_from_defect(
-                defect_entry.defect,
-                symprec=symprec,
-                verbose=equiv_sites_verbose,
-                **kwargs,
-            )
-            # possibly pymatgen DefectEntry object without defect_supercell_site set
-            if relaxed:
-                warnings.warn(
-                    "Symmetry determination failed with the standard approach (likely due to this being a "
-                    "DefectEntry which has not been generated/parsed with doped?). Thus the _relaxed_ "
-                    "point group symmetry cannot be reliably automatically determined."
-                )
-                return (point_group, not matching) if return_periodicity_breaking else point_group
-
-            return point_group
-
-        if not relaxed:
-            # `site_symmetry_symbols` should be used (within this equiv sites approach) for unrelaxed
-            # defects (rather than `pointgroup`), as the site symmetry can be lower than the crystal point
-            # group, but not vice versa; so when populating all equivalent sites (of the defect site,
-            # in the bulk supercell) the overall point group should be retained and is not necessarily the
-            # defect site symmetry. e.g. consider populating all equivalent sites of a C1 interstitial
-            # site in a structure (such as CdTe), then the overall point group is still the bulk point
-            # group, but the site symmetry is in fact C1.
-            # This issue is avoided for relaxed defect supercells as we take the symm_ops of our reduced
-            # symmetry cell rather than that of the bulk (so no chance of spurious symmetry upgrade from
-            # equivalent sites), and hence the max point symmetry is the point symmetry of the defect
-            spglib_point_group_symbols = [
-                schoenflies_from_hermann(hermann_symbol)
-                for hermann_symbol in symm_dataset.site_symmetry_symbols[-len(unique_sites) :]
-            ]  # get point group symbols for all unique sites
-            spglib_point_group_symbol = max(
-                spglib_point_group_symbols, key=group_order_from_schoenflies
-            )  # use highest symmetry point group symbol
-
-            # Note that, if the supercell is non-periodicity-breaking, then the site symmetry can be simply
-            # determined using the point group of the unrelaxed defect structure:
-            # unrelaxed_defect_supercell = defect_entry.calculation_metadata.get(
-            #     "unrelaxed_defect_structure", defect_supercell
-            # )
-            # return schoenflies_from_hermann(
-            #     get_sga(unrelaxed_defect_supercell, symprec).get_symmetry_dataset().pointgroup,
-            # )
-            # But current approach works for all cases with unrelaxed defect structures
-
-        else:
-            # For relaxed defects the "defect supercell site" is not necessarily the true centre of mass of
-            # the defect (e.g. for split-interstitials, split-vacancies, swapped vacancies etc),
-            # so use 'pointgroup' output (in this case the reduced symmetry avoids the symmetry-upgrade
-            # possibility with the equivalent sites, as when relaxed=False)
-            spglib_point_group_symbol = schoenflies_from_hermann(symm_dataset.pointgroup)
-
-            # This also works (at least for non-periodicity-breaking supercells) for relaxed defects in
-            # most cases, but is slightly less robust (more sensitive to ``symprec`` choice) than the
-            # approach above:
-            # schoenflies_from_hermann(
-            #     get_sga(
-            #         defect_supercell, symprec=symprec
-            #     ).get_symmetry_dataset().pointgroup
-            # )
-
-    if spglib_point_group_symbol is not None:
-        return (
-            (spglib_point_group_symbol, not matching)
-            if return_periodicity_breaking
-            else (spglib_point_group_symbol)
-        )
-
-    # symm_ops approach failed, just use diagonal defect supercell approach:
-    if relaxed:
-        raise RuntimeError(
-            "Site symmetry could not be determined using the defect supercell, and so the relaxed site "
-            "symmetry cannot be automatically determined (set relaxed=False to obtain the (unrelaxed) "
-            "bulk site symmetry)."
-        )
-
-    defect_diagonal_supercell = defect_entry.defect.get_supercell_structure(
-        sc_mat=np.array([[2, 0, 0], [0, 2, 0], [0, 0, 2]]),
-        dummy_species="X",
-    )  # create defect supercell, which is a diagonal expansion of the unit cell so that the defect
-    # periodic image retains the unit cell symmetry, in order not to affect the point group symmetry
-    sga = get_sga(defect_diagonal_supercell, symprec=symprec or 0.01)
-    point_group = schoenflies_from_hermann(sga.get_point_group_symbol())
-    return (point_group, not matching) if return_periodicity_breaking else point_group
-
-
-def _check_relaxed_defect_symmetry_determination(
-    defect_entry: DefectEntry,
-    unrelaxed_defect_structure: Structure | None = None,
-    symprec: float = 0.1,
-    verbose: bool = False,
-    equiv_sites_verbose: bool = False,
-    **kwargs,
-):
+    # otherwise, we have an unrelaxed interstitial -> determine via equivalent sites analysis:
+    # NOTE: ``local_point_symmetry`` on the unrelaxed interstitial structure gives the same result ~10x
+    # faster for ideal interstitial sites, but interstitial sites can sit slightly off their ideal
+    # positions, and the reported bulk site symmetry should remain consistent with ``defect.multiplicity``
+    # / ``equivalent_sites`` (generated by this same equiv-sites machinery in
+    # ``_schoenflies_point_symmetry``), so the equiv-sites approach is retained:
     defect_supercell_bulk_site_coords = _get_defect_supercell_frac_coords(defect_entry, relaxed=False)
-
-    if defect_supercell_bulk_site_coords is None:
-        raise AttributeError(
-            "`defect_entry.defect_supercell_site` or `defect_entry.sc_defect_frac_coords` are not "
-            "defined! Needed to check defect supercell periodicity (for symmetry determination)"
-        )
-
-    if unrelaxed_defect_structure is None:
-        unrelaxed_defect_structure = _get_unrelaxed_defect_structure(defect_entry)
-
-    if unrelaxed_defect_structure is not None:
-        bulk_supercell = _get_bulk_supercell(defect_entry)
-        match = False
-        symm_dataset, unique_sites, symprec, dist_tol = _get_symm_dataset_of_struct_with_all_equiv_sites(
-            defect_supercell_bulk_site_coords,
-            bulk_supercell,
-            symprec=symprec,
-            species=(
-                defect_entry.defect.site.species_string
-                if defect_entry.defect.defect_type == DefectType.Interstitial
-                else "X"
-            ),
-            return_symprec_and_dist_tol_factor=True,
-            verbose=equiv_sites_verbose,
-            **kwargs,
-        )
-        bulk_spglib_point_group_symbols = {
-            schoenflies_from_hermann(hermann_symbol)
-            for hermann_symbol in symm_dataset.site_symmetry_symbols[-len(unique_sites) :]
-        }  # get point group symbols for all unique sites
-
-        # allow some small variation in symprec/dist_tol as the result can be a little sensitive:
-        trial_symprecs = [symprec, symprec * 0.85, symprec * 1.15]
-        for trial_symprec in trial_symprecs:
-            unrelaxed_spglib_point_group_symbol = schoenflies_from_hermann(
-                get_sga(unrelaxed_defect_structure, symprec=trial_symprec)
-                .get_symmetry_dataset()
-                .pointgroup,
+    if defect_supercell_bulk_site_coords is not None:
+        try:
+            return _schoenflies_point_symmetry(
+                defect_supercell_bulk_site_coords,
+                _get_bulk_supercell(defect_entry),
+                symprec=symprec,
+                species=defect_entry.defect.site.species_string,
+                **kwargs,
             )
-            if equiv_sites_verbose:
-                print(
-                    f"Using symprec {trial_symprec}, got point group = "
-                    f"{unrelaxed_spglib_point_group_symbol} for the unrelaxed defect supercell, and the "
-                    f"following for the defect sites: {bulk_spglib_point_group_symbols}"
-                )
 
-            if unrelaxed_spglib_point_group_symbol in bulk_spglib_point_group_symbols:
-                match = True
-                break
+        except AttributeError:  # fall back to direct determination from the Defect object below
+            pass
 
-        if not match:
-            if verbose:
-                warnings.warn(
-                    "`relaxed` is set to True (i.e. get _relaxed_ defect symmetry), but doped has "
-                    "detected that the defect supercell is likely a non-scalar matrix expansion which "
-                    "could be breaking the cell periodicity and possibly preventing the correct _relaxed_ "
-                    "point group symmetry from being automatically determined. You can set relaxed=False "
-                    "to instead get the (unrelaxed) bulk site symmetry, and/or manually "
-                    "check/set/edit the point symmetries and corresponding orientational degeneracy "
-                    "factors by inspecting/editing the "
-                    "calculation_metadata['relaxed point symmetry']/['bulk site symmetry'] and "
-                    "degeneracy_factors['orientational degeneracy'] attributes."
-                )
-            return False
-
-        return True
-
-    return False  # return False if symmetry couldn't be checked
+    # otherwise fall back to ``point_symmetry_from_defect``, for unrelaxed case:
+    return point_symmetry_from_defect(defect_entry.defect, symprec=symprec, **kwargs)
 
 
 def point_symmetry_from_structure(
     structure: Structure,
     bulk_structure: Structure | None = None,
+    defect_position: ArrayLike | None = None,
+    coords_are_cartesian: bool = False,
     symprec: float | None = None,
     relaxed: bool = True,
     verbose: bool | None = None,
-    return_periodicity_breaking: bool = False,
-    skip_atom_mapping_check: bool = False,
     **kwargs,
-) -> str | tuple[str, bool]:
+) -> str:
     r"""
-    Get the point symmetry of a given structure.
+    Get the point symmetry of a defect (or other local perturbation) in a given
+    (supercell) structure.
 
-    Note: For certain non-trivial supercell expansions, the broken cell
-    periodicity can break the site symmetry and lead to incorrect point
-    symmetry determination (particularly if using non-scalar supercell matrices
-    with high symmetry materials). If the unrelaxed bulk structure
-    (``bulk_structure``) is also supplied, then ``doped`` will determine the
-    defect site and then automatically check if this is the case, and warn you
-    if so.
+    The point symmetry is determined by direct isometry analysis of the local
+    defect environment (see |point_symmetry_from_defect_entry| and
+    ``local_point_symmetry`` for algorithm details), which is insensitive to
+    periodicity-breaking supercell shapes (i.e. supercells whose shape breaks
+    translational symmetries of the host crystal -- as can occur with
+    non-diagonal supercell expansions), unlike global space-group analysis of
+    the supercell (with e.g. ``spglib``).
 
-    This can also be checked by using this function on your doped `generated`
-    defects:
+    If the bulk (pristine, reference) structure is provided
+    (``bulk_structure``; recommended), it is used to determine the defect /
+    local perturbation position and the candidate symmetry operations of the
+    host crystal. Otherwise, the defect / local perturbation position is taken
+    from ``defect_position`` if provided, or guessed using SOAP-based local
+    environment analysis (``guess_defect_position``; requires ``dscribe``), and
+    candidate symmetry operations are generated directly from the local atomic
+    geometry. This position is only used to place the cluster sphere for local
+    symmetry analysis; the symmetry centre itself is derived from the
+    identified symmetry operations, with the analysis re-run recentred on the
+    derived centre when it differs appreciably from the initial (guessed)
+    position. Without a bulk reference cell, the (guessed) defect position
+    (i.e. cluster centre) needs to be accurate to ~1 - 2 Å (depending on the
+    supercell size).
 
-    .. code-block:: python
+    To sanity-check results, the derived symmetry centre and the cluster
+    centre used can be obtained by calling ``local_point_symmetry`` directly
+    (returned info dict, ``"centre_cart"`` and ``"cluster_centre_cart"`` keys),
+    or printed with ``verbose=True``; when working from a |DefectEntry|, they
+    are stored in ``calculation_metadata`` (under ``"defect symmetry centre"``
+    and ``"symmetry cluster centre"``) by |point_symmetry_from_defect_entry|.
 
-        from doped.generation import get_defect_name_from_entry
-        for defect_name, defect_entry in defect_gen.items():
-            print(defect_name,
-                  get_defect_name_from_entry(defect_entry, relaxed=False),
-                  get_defect_name_from_entry(defect_entry), "\n")
-
-    And if the point symmetries match in each case, then using this function on
-    your parsed `relaxed` ``DefectEntry`` objects should correctly determine
-    the final relaxed defect symmetry -- otherwise periodicity-breaking
-    prevents this.
+    In the bulk-reference-free case, the local isometry result is also
+    cross-checked against global space-group analysis of the defect supercell
+    (whose point group matches the defect site symmetry, for supercells
+    containing a single defect and without spurious periodicity-breaking),
+    taking the higher-symmetry result -- as each approach can only spuriously
+    `lower` the true symmetry (periodicity-breaking supercell shapes for the
+    global analysis; imperfect cluster centring for the local analysis).
 
     If ``bulk_structure`` is supplied and ``relaxed`` is set to ``False``, then
-    returns the bulk site symmetry of the defect, which for
-    vacancies/substitutions is the symmetry of the corresponding bulk site,
-    while for interstitials it is the point symmetry of the `final relaxed`
+    returns the bulk site symmetry of the defect / local perturbation, which
+    for vacancies/substitutions is the symmetry of the corresponding bulk site,
+    while for interstitials it is the point symmetry of the `relaxed`
     interstitial site when placed in the (unrelaxed) bulk structure.
 
+    Note: this function determines the point symmetry of the local defect /
+    perturbation environment. For the global point group (crystal class) of a
+    (perfect) crystal structure, use :func:`schoenflies_from_structure`.
+
     Args:
-        structure (Structure):
-            ``Structure`` object for which to determine the point symmetry.
-        bulk_structure (Structure):
-            ``Structure`` object of the bulk structure, if known. Default is
-            ``None``. If provided and ``relaxed = True``, will be used to check
-            if the supercell is breaking the crystal periodicity (and thus
-            preventing accurate determination of the relaxed defect point
-            symmetry) and warn you if so.
+        structure (|Structure|):
+            Defect (supercell) structure for which to determine the defect
+            point symmetry.
+        bulk_structure (|Structure|):
+            |Structure| object of the bulk (pristine, reference) structure,
+            if available. Default is ``None``.
+        defect_position (ArrayLike):
+            Approximate position of the defect in ``structure`` (fractional
+            coordinates by default, or Cartesian if
+            ``coords_are_cartesian = True``); only needs to be accurate to a
+            few Å (if a bulk reference structure is provided, ~1-3 Å otherwise,
+            depending on the supercell size). If ``None`` (default), the defect
+            position is determined from bulk vs defect structure comparison if
+            ``bulk_structure`` is provided, or guessed using SOAP-based local
+            environment analysis (``guess_defect_position``; requires
+            ``dscribe``) otherwise.
+        coords_are_cartesian (bool):
+            If ``True``, ``defect_position`` is interpreted as Cartesian
+            coordinates. Default is ``False`` (fractional coordinates).
         symprec (float):
-            Symmetry precision to use for determining symmetry operations and
-            thus point symmetries with ``spglib``. Default is 0.01 for
-            unrelaxed structures, 0.1 for relaxed (to account for residual
-            structural noise, matching that used by the ``Materials Project``).
-            You may want to adjust for your system (e.g. if there are very
-            slight octahedral distortions etc.).
-            If ``fixed_symprec_and_dist_tol_factor`` is ``False`` (default),
-            this value will be automatically adjusted (up to 10x, down to 0.1x)
-            until the identified equivalent sites from ``spglib`` have
-            consistent point group symmetries. Setting ``verbose`` to ``True``
-            will print information on the trialled ``symprec`` (and
-            ``dist_tol_factor`` values).
+            Distance tolerance (in Å) for symmetry determination. As in
+            ``spglib``, an operation is considered a symmetry of the (local)
+            structure if it maps each (locally observable) atomic position
+            onto a matching position within ``symprec``. Default is 0.01 Å for
+            unrelaxed structures (``relaxed=False``; matching the
+            ``pymatgen``/``spglib`` default), and 0.1 Å for relaxed structures
+            (to account for residual structural noise, matching that used by
+            the ``Materials Project``). You may want to adjust for your
+            system (e.g. if there are very slight octahedral distortions etc.).
         relaxed (bool):
             If ``False``, determines the site symmetry using the defect site
-            `in the unrelaxed bulk supercell` (i.e. the bulk site symmetry),
-            otherwise tries to determine the point symmetry of the relaxed
-            defect in the defect supercell. Default is ``True``.
+            `in the unrelaxed bulk supercell` (i.e. the bulk site symmetry;
+            requires ``bulk_structure``), otherwise determines the point
+            symmetry of the (relaxed) defect / local perturbation in
+            ``structure``. Default is ``True``.
         verbose (bool):
-            If ``None`` (default) or ``True``, prints a warning if the
-            supercell is detected to break the crystal periodicity (and hence
-            not be able to return a reliable `relaxed` point symmetry).
-            ``True`` corresponds to higher verbosity, where information on
-            trialled ``symprec`` and ``dist_tol_factor`` values in equivalent
-            site generation is also printed. Default is ``None``.
-        return_periodicity_breaking (bool):
-            If ``True``, also returns a boolean specifying if the supercell has
-            been detected to break the crystal periodicity (and hence not be
-            able to return a reliable `relaxed` point symmetry) or not. Default
-            is ``False``.
-        skip_atom_mapping_check (bool):
-            If ``True``, skips the atom mapping check which ensures that the
-            bulk and defect supercell lattice definitions are matched
-            (important for accurate defect site determination and charge
-            corrections). Can be used to speed up parsing when you are sure
-            the cell definitions match (e.g. both supercells were generated
-            with ``doped``). Default is ``False``.
+            If ``True``, prints diagnostic information about the local symmetry
+            analysis. Default is ``None`` (no diagnostic output).
         **kwargs:
-            Additional keyword arguments to pass to ``get_all_equiv_sites``,
-            such as ``dist_tol_factor`` and
-            ``fixed_symprec_and_dist_tol_factor``.
+            Additional keyword arguments to pass to ``local_point_symmetry``
+            when ``relaxed=True`` (``centre_error_range``, ``bulk_symprec``),
+            or ``get_all_equiv_sites`` when ``relaxed=False`` (such as
+            ``dist_tol_factor``); kwargs not applicable to the chosen mode are
+            ignored. ``site_tol`` is passed to
+            ``template_defect_entry_from_structures`` when ``bulk_structure``
+            is provided (see ``defect_site_from_structures``).
 
     Returns:
-        str:
-            Structure point symmetry (and if
-            ``return_periodicity_breaking = True``, a boolean specifying if the
-            supercell has been detected to break the crystal periodicity).
+        str: Defect point symmetry (Schoenflies symbol).
     """
-    if symprec is None:
-        symprec = 0.1 if relaxed else 0.01  # relaxed structures likely have structural noise
+    if symprec is None:  # expanded symprec for relaxed structures to account for structural noise
+        symprec = 0.1 if relaxed else 0.01
 
-    spglib_point_group_symbol = None
-    if relaxed and bulk_structure is None:
-        with contextlib.suppress(Exception):
-            spglib_point_group_symbol = schoenflies_from_hermann(
-                get_sga(structure, symprec=symprec).get_point_group_symbol()
-            )
-        if spglib_point_group_symbol is not None:
-            return (
-                (spglib_point_group_symbol, False)
-                if return_periodicity_breaking
-                else spglib_point_group_symbol
-            )
-
-    if bulk_structure is not None:
-        defect_entry = _partial_defect_entry_from_structures(
-            bulk_structure,
+    if bulk_structure is not None:  # create a defect entry and use ``point_symmetry_from_defect_entry``:
+        defect_entry = template_defect_entry_from_structures(
             structure,
+            bulk_structure,
             oxi_state="Undetermined",
             multiplicity=1,
-            skip_atom_mapping_check=skip_atom_mapping_check,
+            site_tol=kwargs.pop("site_tol", None),
         )
 
         return point_symmetry_from_defect_entry(
@@ -3159,15 +4091,51 @@ def point_symmetry_from_structure(
             symprec=symprec,
             relaxed=relaxed,
             verbose=verbose,
-            return_periodicity_breaking=return_periodicity_breaking,
             **kwargs,
         )
 
-    # else bulk structure is None and normal relaxed structure symmetry determination failed
-    raise RuntimeError(
-        "Target site symmetry could not be determined using just the input structure. Please also supply "
-        "the unrelaxed bulk structure (`bulk_structure`)."
+    if not relaxed:
+        raise RuntimeError(
+            "The bulk site symmetry (`relaxed=False`) cannot be determined without a bulk reference "
+            "structure. Please also supply the unrelaxed bulk structure (`bulk_structure`)."
+        )
+
+    defect_frac_coords = None
+    if defect_position is not None:
+        defect_frac_coords = (
+            structure.lattice.get_fractional_coords(defect_position)
+            if coords_are_cartesian
+            else np.asarray(defect_position)
+        )
+
+    symbol, _ops, _info = local_point_symmetry(
+        structure,
+        bulk_supercell=None,
+        defect_frac_coords=defect_frac_coords,  # if still None, guessed in ``local_point_symmetry``
+        symprec=symprec,
+        verbose=bool(verbose),
+        **{k: kwargs[k] for k in ("centre_error_range", "radius") if k in kwargs},  # no bulk_symprec
     )
+
+    # cross-check against global space-group analysis of the defect supercell, whose point group matches
+    # the defect site symmetry for supercells containing a single defect and no periodicity-breaking. Each
+    # approach can only spuriously _lower_ the true symmetry (global analysis: periodicity-breaking
+    # supercell shapes; local analysis: imperfect cluster sphere centring, beyond what the ops-derived
+    # recentring re-run can recover), so the higher-symmetry result is taken:
+    spglib_symbol = None
+    with contextlib.suppress(SymmetryUndeterminedError):
+        spglib_symbol = schoenflies_from_structure(structure, symprec=symprec)
+    if spglib_symbol is not None and group_order_from_schoenflies(
+        spglib_symbol
+    ) > group_order_from_schoenflies(symbol):
+        if verbose:
+            print(
+                f"Global spglib analysis of the defect supercell gives a higher point symmetry "
+                f"({spglib_symbol}) than reference-free local isometry analysis ({symbol}); taking the "
+                f"higher-symmetry result (see ``point_symmetry_from_structure`` docstring)."
+            )
+        return spglib_symbol
+    return symbol
 
 
 def point_symmetry_from_site(
@@ -3181,13 +4149,13 @@ def point_symmetry_from_site(
     Get the point symmetry of a site in a structure.
 
     Args:
-        site (Union[PeriodicSite, np.ndarray, list]):
+        site (|PeriodicSite| | np.ndarray | list):
             Site for which to determine the point symmetry. Can be a
-            ``PeriodicSite`` object, or a list or numpy array of the
+            |PeriodicSite| object, or a list or numpy array of the
             coordinates of the site (fractional coordinates by default, or
             Cartesian if ``coords_are_cartesian = True``).
-        structure (Structure):
-            ``Structure`` object for which to determine the point symmetry of
+        structure (|Structure|):
+            |Structure| object for which to determine the point symmetry of
             the site.
         coords_are_cartesian (bool):
             If ``True``, the site coordinates are assumed to be in Cartesian
@@ -3196,17 +4164,10 @@ def point_symmetry_from_site(
             Symmetry precision to use for determining symmetry operations and
             thus point symmetries with ``spglib``. Default is 0.01. You may
             want to adjust for your system (e.g. if there are very slight
-            octahedral distortions etc.). If
-            ``fixed_symprec_and_dist_tol_factor`` is ``False`` (default), this
-            value will be automatically adjusted (up to 10x, down to 0.1x)
-            until the identified equivalent sites from ``spglib`` have
-            consistent point group symmetries. Setting ``verbose`` to ``True``
-            will print information on the trialled ``symprec`` (and
-            ``dist_tol_factor`` values).
+            octahedral distortions etc.).
         **kwargs:
             Additional keyword arguments to pass to ``get_all_equiv_sites``,
-            such as ``dist_tol_factor``, ``fixed_symprec_and_dist_tol_factor``,
-            and ``verbose``.
+            such as ``dist_tol_factor``.
 
     Returns:
         str: Site point symmetry.
@@ -3217,30 +4178,18 @@ def point_symmetry_from_site(
         )
 
     try:
-        symm_dataset, unique_sites = _get_symm_dataset_of_struct_with_all_equiv_sites(
-            site.frac_coords,
-            structure,
-            symprec=symprec,
-            species=site.species_string,
-            **kwargs,
+        return _schoenflies_point_symmetry(
+            site.frac_coords, structure, symprec=symprec, species=site.species_string, **kwargs
         )
     except SymmetryUndeterminedError:
-        symm_dataset, unique_sites = _get_symm_dataset_of_struct_with_all_equiv_sites(
+        return _schoenflies_point_symmetry(
             site.frac_coords, structure, symprec=symprec, species="X", **kwargs
         )
 
-    spglib_point_group_symbols = [
-        schoenflies_from_hermann(hermann_symbol)
-        for hermann_symbol in symm_dataset.site_symmetry_symbols[-len(unique_sites) :]
-    ]  # get point group symbols for all unique sites
-    return max(
-        spglib_point_group_symbols, key=group_order_from_schoenflies
-    )  # use highest symmetry point group symbol
 
-
-# Schoenflies, Hermann-Mauguin, spgid dict: (Taken from the excellent Abipy with GNU GPL License)
-_PTG_IDS = [
-    ("C1", "1", 1),
+# Schoenflies, Hermann-Mauguin, (first) space group number (spgid) dict: (From Abipy, with GNU GPL License)
+_PTG_IDS = [  # the space group number here is the first space group with that point group, with all...
+    ("C1", "1", 1),  # ...subsequent space groups having that point group, till the next entry in this list
     ("Ci", "-1", 2),
     ("C2", "2", 3),
     ("Cs", "m", 6),
@@ -3265,7 +4214,7 @@ _PTG_IDS = [
     ("C6h", "6/m", 175),
     ("D6", "622", 177),
     ("C6v", "6mm", 183),
-    ("D3h", "-6m2", 189),
+    ("D3h", "-6m2", 187),
     ("D6h", "6/mmm", 191),
     ("T", "23", 195),
     ("Th", "m-3", 200),
@@ -3277,6 +4226,46 @@ _PTG_IDS = [
 _SCH_to_HERM = {t[0]: t[1] for t in _PTG_IDS}
 _HERM_to_SCH = {t[1]: t[0] for t in _PTG_IDS}
 sch_symbols = list(_SCH_to_HERM.keys())
+"""
+Schoenflies point group symbols (e.g. ``C1``, ``D4h``).
+"""
+
+
+def schoenflies_from_spacegroup_number(sg_number: int) -> str:
+    """
+    Get the Schoenflies symbol of the point group (crystal class) of the given
+    space group number.
+
+    Space groups are ordered by crystal class, so the point group of space
+    group number ``n`` is that of the largest first-space-group-number entry
+    (in ``_PTG_IDS``) which is <= ``n``. Equivalent to
+    :func:`schoenflies_from_structure` (used internally in ``doped``), but
+    taking only the space group number -- so usable without a |Structure|.
+
+    Args:
+        sg_number (int): The space group number (1-230).
+
+    Returns:
+        str: Schoenflies point group symbol.
+    """
+    return max((t for t in _PTG_IDS if t[2] <= sg_number), key=lambda t: t[2])[0]
+
+
+def schoenflies_from_structure(structure: Structure, symprec: float = 0.01) -> str:
+    """
+    Get the Schoenflies symbol of the point group (crystal class) of the given
+    |Structure|.
+
+    Args:
+        structure (|Structure|):
+            Structure for which to determine the point group (crystal class).
+        symprec (float):
+            Symmetry tolerance for ``spglib``. Default is 0.01.
+
+    Returns:
+        str: Schoenflies point group symbol.
+    """
+    return schoenflies_from_hermann(get_sga(structure, symprec=symprec).get_point_group_symbol())
 
 
 def schoenflies_from_hermann(herm_symbol):
@@ -3350,6 +4339,99 @@ def group_order_from_schoenflies(sch_symbol):
     return _point_group_order[sch_symbol]
 
 
+def _num_electrons_from_charge_state(structure: Structure, charge_state: int = 0) -> int:
+    """
+    Get the total number of electrons (including core electrons! -- so
+    different to ``NELECT`` in VASP in most cases) for a given structure and
+    charge state.
+
+    Args:
+        structure (|Structure|):
+            The structure for which to get the total number of electrons.
+        charge_state (int):
+            The charge state of the system. Default is 0.
+
+    Returns:
+        int:
+            The total number of electrons in the system, including core
+            electrons.
+    """
+    total_Z = int(
+        sum(Element(elt).Z * num for elt, num in structure.composition.get_el_amt_dict().items())
+    )
+    return int(total_Z + charge_state)
+
+
+def _simple_spin_degeneracy_from_num_electrons(num_electrons: int = 0) -> int:
+    """
+    Get the spin degeneracy of a system from the total number of electrons,
+    assuming simple singlet (S=0) behaviour for even-electron systems or
+    doublet (S=1/2) behaviour for odd-electron systems.
+
+    Spin multiplicity is equal to ``2S + 1``, so 1 for singlets (S = 0), 2 for
+    doublets (S = 1/2), 3 for triplets (S = 1) etc.
+
+    Args:
+        num_electrons (int): The total number of electrons.
+
+    Returns:
+        int:
+            The spin multiplicity assuming singlet or doublet behaviour.
+    """
+    return int(num_electrons % 2 + 1)
+
+
+def _spin_degeneracy_from_num_electrons_and_magnetization(
+    num_electrons: int, magnetization: float | np.ndarray | None = None
+) -> int:
+    """
+    Get the spin degeneracy (multiplicity) of a system from its total number of
+    electrons and (optionally) its total magnetization.
+
+    Spin degeneracy is determined from the total magnetization and thus
+    electron spin (S = N_μB/2 -- where N_μB is the magnetization in Bohr
+    magnetons, i.e. electronic units), using the spin multiplicity equation:
+    ``g_spin = 2S + 1``. If ``magnetization`` is ``None``, simple spin
+    behaviour is assumed, with singlet (S = 0) behaviour for even-electron
+    systems and doublet (S = 1/2) behaviour for odd-electron systems.
+
+    For non-collinear (NCL) magnetization (e.g. spin-orbit coupling (SOC)
+    calculations), the magnetization ``N_μB`` becomes a vector (spinor), in
+    which case we take the vector norm as the total magnetization. This can be
+    non-integer in these cases (e.g. due to SOC mixing of spin states, as
+    **_S_** is no longer a good quantum number). As an approximation for these
+    cases, we round ``N_μB`` to the nearest integer which would be allowed
+    under collinear magnetism (i.e. even numbers for even-electron systems,
+    odd numbers for odd-electron systems).
+
+    Args:
+        num_electrons (int):
+            The total number of electrons in the system.
+        magnetization (float | np.ndarray | None):
+            The total magnetization of the system (scalar, or vector for
+            non-collinear calculations). If ``None`` (default), simple
+            singlet/doublet behaviour is assumed from the electron count.
+
+    Returns:
+        int: Spin degeneracy of the system.
+    """
+    if magnetization is None:
+        return _simple_spin_degeneracy_from_num_electrons(int(num_electrons))
+
+    # take the vector norm as the total magnetization (for NCL (SOC) / vector magnetization):
+    total_magnetization = float(np.linalg.norm(magnetization))
+
+    # round to nearest possible value (even numbers for even-electron systems, odd for odd-electron):
+    if num_electrons % 2 == 0:  # even-electron system, spin degeneracy = 1, 3, 5, ...
+        total_magnetization = round(total_magnetization / 2) * 2  # nearest even number
+    else:
+        total_magnetization = round((total_magnetization - 1) / 2) * 2 + 1  # nearest odd number
+
+    # spin multiplicity = 2S + 1 = 2(mag/2) + 1 = mag + 1 (where mag is in Bohr magnetons
+    # i.e. number of electrons, as in VASP):
+    return int(abs(total_magnetization) + 1)
+
+
 def get_orientational_degeneracy(
     defect_entry: DefectEntry | None = None,
     relaxed_point_group: str | None = None,
@@ -3360,10 +4442,10 @@ def get_orientational_degeneracy(
 ) -> float:
     r"""
     Get the orientational degeneracy factor for a given `relaxed`
-    ``DefectEntry``, by supplying either the ``DefectEntry`` object or the
-    bulk-site & relaxed defect point group symbols (e.g. "Td", "C3v" etc.).
+    |DefectEntry|, by supplying either the |DefectEntry| object or the bulk-
+    site & relaxed defect point group symbols (e.g. "Td", "C3v" etc.).
 
-    If a ``DefectEntry`` is supplied (and the point group symbols are not),
+    If a |DefectEntry| is supplied (and the point group symbols are not),
     this is computed by determining the `relaxed` defect point symmetry and the
     (unrelaxed) bulk site symmetry, and then getting the ratio of their point
     group orders (equivalent to the ratio of partition functions or number of
@@ -3376,43 +4458,24 @@ def get_orientational_degeneracy(
     ``DefectEntry.defect``, or
     ``calculation_metadata["bulk_site"]/["unrelaxed_defect_structure"]``.
 
-    Note: This tries to use the ``defect_entry.defect_supercell`` to determine
-    the `relaxed` site symmetry. However, it should be noted that this is not
-    guaranteed to work in all cases; namely for non-diagonal supercell
-    expansions, or sometimes for non-scalar supercell expansion matrices (e.g.
-    a 2x1x2 expansion)(particularly with high-symmetry materials) which can
-    mess up the periodicity of the cell. ``doped`` tries to automatically check
-    if this is the case, and will warn you if so.
+    The relaxed defect point symmetry is determined by direct isometry analysis
+    of the local defect environment (see |point_symmetry_from_defect_entry|
+    and ``local_point_symmetry`` for algorithm details), which is insensitive
+    to periodicity-breaking supercell shapes (unlike global space-group
+    analysis).
 
-    This can also be checked by using this function on your doped `generated`
-    defects:
-
-    .. code-block:: python
-
-        from doped.generation import get_defect_name_from_entry
-        for defect_name, defect_entry in defect_gen.items():
-            print(defect_name,
-                  get_defect_name_from_entry(defect_entry, relaxed=False),
-                  get_defect_name_from_entry(defect_entry), "\n")
-
-    And if the point symmetries match in each case, then using this function on
-    your parsed `relaxed` ``DefectEntry`` objects should correctly determine
-    the final relaxed defect symmetry (and orientational degeneracy) --
-    otherwise periodicity-breaking prevents this.
-
-    If periodicity-breaking prevents auto-symmetry determination, you can
-    manually determine the relaxed defect and bulk-site point symmetries,
-    and/or orientational degeneracy, from visualising the structures (e.g.
-    using VESTA)(can use ``get_orientational_degeneracy`` to obtain the
-    corresponding orientational degeneracy factor for given defect/bulk-site
-    point symmetries) and setting the corresponding values in the
+    You can also manually determine the relaxed defect and bulk site point
+    symmetries, and/or orientational degeneracy, from visualising the
+    structures (e.g. using VESTA)(can use |get_orientational_degeneracy| to
+    obtain the corresponding orientational degeneracy factor for given
+    defect/bulk site point symmetries) and setting the corresponding values in
     ``calculation_metadata['relaxed point symmetry']/['bulk site symmetry']``
     and/or ``degeneracy_factors['orientational degeneracy']`` attributes. Note
-    that the bulk-site point symmetry corresponds to that of
+    that the bulk site point symmetry corresponds to that of
     ``DefectEntry.defect``, or equivalently
     ``calculation_metadata["bulk_site"]/["unrelaxed_defect_structure"]``, which
     for vacancies/substitutions is the symmetry of the corresponding bulk site,
-    while for interstitials it is the point symmetry of the `final relaxed`
+    while for interstitials it is the point symmetry of the `relaxed`
     interstitial site when placed in the (unrelaxed) bulk structure. The
     degeneracy factor is used in the calculation of defect/carrier
     concentrations and Fermi level behaviour (discussion in
@@ -3420,50 +4483,42 @@ def get_orientational_degeneracy(
     https://doi.org/10.1038/s41578-025-00879-y...).
 
     Args:
-        defect_entry (DefectEntry):
-            ``DefectEntry`` object. (Default = None)
-        relaxed_point_group (str):
+        defect_entry (|DefectEntry|):
+            |DefectEntry| object. (Default = None)
+        relaxed_point_group (str | None):
             Point group symmetry (e.g. "Td", "C3v" etc.) of the `relaxed`
             defect structure, if already calculated / manually determined.
             Default is ``None`` (automatically calculated by ``doped``).
-        bulk_site_point_group (str):
+        bulk_site_point_group (str | None):
             Point group symmetry (e.g. "Td", "C3v" etc.) of the defect site in
             the bulk, if already calculated / manually determined. For
             vacancies/substitutions, this should match the site symmetry label
             from ``doped`` when generating the defect, while for interstitials
-            it should be the point symmetry of the `final relaxed` interstitial
-            site, when placed in the bulk structure.
+            it should be the point symmetry of the `relaxed` interstitial site,
+            when placed in the bulk structure.
             Default is ``None`` (automatically calculated by ``doped``).
         symprec (float):
-            Symmetry precision to use for determining symmetry operations and
-            thus point symmetries with ``spglib``, for the `relaxed` point
-            symmetry. Default is ``0.1`` which matches that used by the
-            ``Materials Project`` and is larger than the ``pymatgen`` default
-            of ``0.01`` to account for residual structural noise in relaxed
-            defect supercells. You may want to adjust for your system (e.g. if
-            there are very slight octahedral distortions etc.).
-            If ``fixed_symprec_and_dist_tol_factor`` is ``False`` (default),
-            this value will be automatically adjusted (up to 10x, down to 0.1x)
-            until the identified equivalent sites from ``spglib`` have
-            consistent point group symmetries. Setting ``verbose`` to ``True``
-            will print information on the trialled ``symprec`` (and
-            ``dist_tol_factor`` values).
+            Distance tolerance (in Å) for `relaxed` defect point symmetry
+            determination (see |point_symmetry_from_defect_entry|). Default
+            is ``0.1`` which matches that used by the ``Materials Project``
+            and is larger than the ``pymatgen`` default of ``0.01`` to
+            account for residual structural noise in relaxed defect
+            supercells. You may want to adjust for your system (e.g. if there
+            are very slight octahedral distortions etc.).
         bulk_symprec (float):
             Symmetry precision to use for determining symmetry operations and
             thus point symmetries with ``spglib``, for the `unrelaxed` (bulk
-            site) point symmetry. Default is ``0.01`` which matches the
-            ``pymatgen`` default. You may want to adjust for your system (e.g.
-            if there are very slight octahedral distortions etc.).
-            If ``fixed_symprec_and_dist_tol_factor`` is ``False`` (default),
-            this value will be automatically adjusted (up to 10x, down to 0.1x)
-            until the identified equivalent sites from ``spglib`` have
-            consistent point group symmetries. Setting ``verbose`` to ``True``
-            will print information on the trialled ``symprec`` (and
-            ``dist_tol_factor`` values).
+            site) point symmetry -- also used for generating the candidate
+            rotations (from the bulk structure) in the `relaxed` local symmetry
+            analysis. Default is ``0.01`` which matches the ``pymatgen``
+            default. You may want to adjust for your system (e.g. if there are
+            very slight octahedral distortions etc.).
         **kwargs:
-            Additional keyword arguments to pass to ``get_all_equiv_sites``,
-            such as ``dist_tol_factor``, ``fixed_symprec_and_dist_tol_factor``,
-            and ``verbose``.
+            Additional keyword arguments to pass to
+            |point_symmetry_from_defect_entry|, such as ``dist_tol_factor``
+            (for ``get_all_equiv_sites`` in the unrelaxed bulk-site analysis)
+            or ``centre_error_range`` (for ``local_point_symmetry`` in the
+            relaxed analysis).
 
     Returns:
         float: Orientational degeneracy factor for the defect.
@@ -3475,108 +4530,24 @@ def get_orientational_degeneracy(
                 "provided for doped to determine the orientational degeneracy! "
             )
 
-    elif defect_entry.bulk_entry is None:
-        raise ValueError(
-            "bulk_entry must be set for defect_entry to determine the (relaxed) orientational degeneracy! "
-            "(i.e. must be a parsed DefectEntry)"
-        )
+    else:
+        if relaxed_point_group is None:
+            relaxed_point_group = point_symmetry_from_defect_entry(
+                defect_entry,
+                symprec=symprec,
+                bulk_symprec=bulk_symprec,  # also used for bulk candidate rotations in local analysis
+                relaxed=True,  # relaxed
+                **kwargs,
+            )
 
-    if relaxed_point_group is None:
-        # this will throw warning if auto-detected that supercell breaks trans symmetry
-        relaxed_point_group = point_symmetry_from_defect_entry(
-            defect_entry,  # type: ignore
-            symprec=symprec,
-            relaxed=True,  # relaxed
-            **kwargs,
-        )
-
-    if bulk_site_point_group is None:
-        bulk_site_point_group = point_symmetry_from_defect_entry(
-            defect_entry,  # type: ignore
-            symprec=bulk_symprec,  # same default (None) as equiv_sites (-> multiplicity) for consistency
-            relaxed=False,  # unrelaxed
-            **kwargs,
-        )
-
-    # actually fine for split-vacancies (e.g. Ke's V_Sb in Sb2O5), or antisite-swaps etc:
-    # (so avoid warning for now; user will be warned anyway if symmetry determination failing)
-    # if orientational_degeneracy < 1 and not (
-    #     defect_type == DefectType.Interstitial
-    #     or (isinstance(defect_type, str) and defect_type.lower() == "interstitial")
-    # ):
-    #     raise ValueError(
-    #         f"From the input/determined point symmetries, an orientational degeneracy factor of "
-    #         f"{orientational_degeneracy} is predicted, which is less than 1, which is not reasonable "
-    #         f"for vacancies/substitutions, indicating an error in the symmetry determination!"
-    #     )
+        if bulk_site_point_group is None:
+            bulk_site_point_group = point_symmetry_from_defect_entry(
+                defect_entry,
+                symprec=bulk_symprec,  # same default as equiv_sites (-> multiplicity) for consistency
+                relaxed=False,  # unrelaxed
+                **kwargs,
+            )
 
     return group_order_from_schoenflies(bulk_site_point_group) / group_order_from_schoenflies(
         relaxed_point_group
-    )
-
-
-def is_periodic_image(
-    sites_1: Iterable[PeriodicSite | np.ndarray],
-    sites_2: Iterable[PeriodicSite | np.ndarray],
-    frac_tol: float = 0.01,
-    same_image: bool = False,
-) -> bool:
-    r"""
-    Determine if the ``PeriodicSite``/``frac_coords`` in ``sites_1`` are a
-    periodic image of those in ``sites_2``.
-
-    This function determines if the set of fractional coordinates in
-    ``sites_1`` are periodic images of those in ``sites_2``, with only unique
-    site matches permitted (i.e. no repeat matches; each site can only have
-    one match).
-
-    If ``same_image`` is ``True``, then the sites must all be of the same
-    periodic image translation (i.e. the same rigid translation vector), such
-    that ``sites_1`` can be `rigidly` translated by any combination of lattice
-    vectors to match the set of fractional coordinates in ``sites_2``.
-
-    Note that the this function tests if the `full` set of sites is a periodic
-    image of the other, and not just that `each` site in ``sites_1`` is
-    (individually) a periodic image of a site in ``sites_2`` (for which the
-    ``PeriodicSite.is_periodic_image`` method could be used).
-
-    Args:
-        sites_1 (list): List of ``PeriodicSite``\s or ``frac_coords`` arrays.
-        sites_2 (list): List of ``PeriodicSite``\s or ``frac_coords`` arrays.
-        frac_tol (float): Fractional coordinate tolerance for comparing sites.
-        same_image (bool):
-            If ``True``, also check that the sites are the `same` periodic
-            image translation (i.e. the same rigid translation vector).
-            Default is ``False``.
-
-    Returns:
-        bool:
-            ``True`` if ``sites_1`` is a periodic image of ``sites_2``,
-            ``False`` otherwise.
-    """
-    sites_1_frac_coords = [site.frac_coords if hasattr(site, "frac_coords") else site for site in sites_1]
-    sites_2_frac_coords = [site.frac_coords if hasattr(site, "frac_coords") else site for site in sites_2]
-
-    if not same_image:
-        return len(sites_1_frac_coords) == len(sites_2_frac_coords) and is_coord_subset_pbc(
-            sites_1_frac_coords, sites_2_frac_coords
-        )
-
-    lattice = Lattice(np.eye(3))  # if fractional coords
-    for sites in [sites_1, sites_2]:
-        if isinstance(next(iter(sites)), PeriodicSite):
-            lattice = next(iter(sites)).lattice
-
-    # first need to match sites with their closest (individual) periodic images, to account for order /
-    # permutation invariance:
-    vecs, d_2 = pbc_shortest_vectors(lattice, sites_1_frac_coords, sites_2_frac_coords, return_d2=True)
-    site_matches, _ = get_linear_assignment_solution(d_2)  # closest individual periodic image matches
-    reordered_sites_2_frac_coords = [sites_2_frac_coords[i] for i in site_matches]
-
-    pbc_frac_dist = np.subtract(sites_1_frac_coords, reordered_sites_2_frac_coords)
-    pbc_frac_diff = pbc_frac_dist - np.round(pbc_frac_dist)
-    return np.allclose(  # all sites are periodic images
-        pbc_frac_diff, np.zeros(pbc_frac_diff.shape), atol=frac_tol
-    ) and (  # all sites are _the same_ translation (periodic image)
-        np.allclose(pbc_frac_dist, pbc_frac_dist[0], atol=frac_tol)
     )

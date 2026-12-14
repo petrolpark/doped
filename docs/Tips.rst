@@ -51,18 +51,17 @@ generated from a different algorithm), and/or customise the generation algorithm
 
 Efficient Interstitial Screening
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-As described in the defect calculation tutorial (`YouTube <https://youtu.be/FWz7nm9qoNg>`__,
-`B站 <https://www.bilibili.com/list/6073855/?sid=4603908&oid=113988666990435&bvid=BV1V5KVeYEMn>`__),
-our recommended workflow for calculating interstitial defects is to first generate the set of candidate
-interstitial sites for your structure using |DefectsGenerator| (which uses Voronoi 
-tessellation for this, see note below), and then perform Gamma-point-only relaxations (using ``vasp_gam``) 
-for each charge state of the generated interstitial candidates, and then pruning some of the candidate 
-sites based on the criteria below. Typically the easiest way to do this is to follow the workflow shown in 
+Our recommended workflow for calculating interstitial defects is to first generate the set of candidate
+interstitial sites for your structure using |DefectsGenerator| (which uses Voronoi tessellation along with
+clustering, exclusion of extremely short interstitial-host distances and candidate adsorbate sites, see note
+below), and then perform Gamma-point-only relaxations (e.g. using ``vasp_gam``) for each charge state of the
+generated interstitial candidates, and then pruning some of the candidate sites based on the criteria below.
+Typically the easiest way to do this is to follow the workflow shown in
 the defect generation tutorial, and then run the |ShakeNBreak| ``vasp_gam`` relaxations for the 
 ``Unperturbed`` and ``Bond_Distortion_0.0%``/``Rattled`` directories of each charge state. Alternatively, 
 you can generate the ``vasp_gam`` relaxation input files by setting ``vasp_gam = True`` in
-:class:`~doped.vasp.DefectsSet` :meth:`~doped.vasp.DefectsSet.write_files()` -- this will rattle 
-the output structures by default to break symmetry (controlled by the ``rattle`` option).
+:class:`~doped.io.vasp.inputs.DefectsSet` :meth:`~doped.io.vasp.inputs.DefectsSet.write_files()` -- this
+will rattle the output structures by default to break symmetry (controlled by the ``rattle`` option).
 
 We can then compare the energies of these trial relaxations, and remove candidates that either:
 
@@ -172,6 +171,60 @@ underlying calculation and/or extreme forces.
 For tips on the ``ShakeNBreak`` part of the defect calculation workflow, please refer to the
 |ShakeNBreakDocs|.
 
+Competing Phases & Chemical Potentials
+--------------------------------------
+Accurate chemical potential limits require well-converged total energies for the host and all competing
+phases (see the |CompetingPhases| / |CompetingPhasesAnalyzer| classes and the
+:doc:`chemical potentials tutorial <chemical_potentials_tutorial>`). ``doped`` automates `k`-point
+convergence testing and input file generation for these calculations, setting sensible defaults for
+smearing/magnetisation (``ISMEAR``/``SIGMA``/``NUPDOWN`` in ``VASP``) etc. depending on whether a phase is 
+a metal, semiconductor/insulator or molecule. A few tips for keeping these calculations efficient -- 
+particularly for metals, which are often the most expensive competing phases -- are given below:
+
+- **Pre-screen polymorphs without SOC:** While spin-orbit coupling (SOC) can be important for accurate
+  `absolute` energies in heavy-element systems (as discussed in |Guidelines Perspective|, Box 1), 
+  `relative` energies of polymorphs `of the same composition/oxidation states` are usually reliable 
+  without SOC. Thus for systems with many candidate polymorphs, you can cheaply pre-screen with non-SOC
+  energies from the relaxations, and then only perform the (expensive) SOC single-point calculations on
+  the ground-state polymorph of each candidate competing phase.
+
+- **Smearing:** Gaussian and Methfessel-Paxton smearing (``ISMEAR = 0`` and ``2``) are the ``doped`` default 
+  settings for insulators and metals for geometry relaxations (and `k`-point convergence testing), but 
+  tetrahedron smearing (``ISMEAR = -5``) typically gives more accurate total energies for the `final` 
+  single-point calculation and converges at lower `k`-point densities, and so is used by default for all solid 
+  phases with :meth:`~doped.chemical_potentials.CompetingPhases.write_singlepoint_files` (set 
+  ``user_incar_settings={"ISMEAR": 0}`` to override). This is particularly useful for metallic competing 
+  phases, which require high `k`-point densities and thus can be very expensive, particularly if also using 
+  hybrid DFT and/or including spin-orbit coupling (SOC). It can be worth re-running k-point convergence 
+  testing (with :meth:`~doped.chemical_potentials.CompetingPhases.write_kpoint_convergence_files`) using 
+  ``user_incar_settings={"ISMEAR": -5}`` to check for cheaper converged `k`-point densities for these final 
+  single-point calculations.
+
+- **``NKRED`` with hybrid DFT:** The Fock exchange contribution in hybrid DFT typically converges at lower 
+  `k`-point densities than the other DFT energy terms, so the
+  `NKRED(X,Y,Z) <https://www.vasp.at/wiki/index.php/NKRED>`__ ``INCAR`` in ``VASP`` (or 
+  `nqx1/2/3 <https://gitlab.com/QEF/q-e/-/tree/develop/PW/examples/EXX_example?ref_type=heads>`__ in 
+  ``Quantum ESPRESSO``) can be used to reduce the number of `k`-points used for the Fock exchange to 
+  greatly reduce the cost with minimal loss of accuracy -- as encouraged in the defect supercell 
+  workflow (see the :ref:`VASP input file generation <generation_tutorial:Prepare VASP calculation files with doped>`
+  section of the defect generation tutorial, and the
+  :attr:`~doped.io.vasp.inputs.DefectRelaxSet.vasp_nkred_std` property). 
+  This is particularly useful for metallic competing phases, which require high `k`-point densities and 
+  thus can be very expensive/memory-demanding, particularly if also using hybrid DFT and/or including 
+  spin-orbit coupling (SOC), but can often use reduced Fock exchange `k`-point densities without 
+  significant loss of accuracy. Of course, if using results from calculations with reduced Fock exchange
+  `k`-point densities, it's important to check the accuracy of this approximation for your system (e.g. by
+  running some quick accuracy/convergence tests).
+
+  - Note however that ``NKRED`` (or alternatively ``ODDONLY``/``EVENONLY``) must divide the number of 
+    `k`-points in each direction, so they can sometimes be awkward to use with symmetry-on ``vasp_std`` 
+    calculations (where the `irreducible` `k`-point grid isn't set beforehand).
+
+- **Memory vs k-points:** Because QM/DFT calculations for metals typically need dense `k`-meshes, memory usage
+  can sometimes become the limiting factor (particularly if using hybrid DFT and/or SOC). In some cases, it 
+  can be preferable to use a larger `supercell` of the phase, with a correspondingly reduced k-point grid 
+  (rather than a small cell with a very dense mesh) to help stay within memory limits.
+
 Layered / Low Dimensional Materials
 --------------------------------------
 Layered and low-dimensional materials introduce complications for defect analysis. One point is that
@@ -226,14 +279,14 @@ Due to the layered structure, the charge and strain associated with the defect i
 defective layer, while that of the layer away from the defect mostly experiences the typical long-range
 electostatic potential of the defect charge. The same behaviour can be seen for `h`-BN in the
 `original eFNV paper <https://doi.org/10.1103/PhysRevB.89.195205>`_ (Figure 4d).
-This means that our usual default of using the
-Wigner-Seitz radius to determine the sampling region is not as good, as it's including sites in the
+This means that our usual default sampling region (sites further from the defect than half the largest
+distance between parallel cell faces) is not as good, as it's including sites in the
 defective layer (circled in orange) which are causing the variance in the potential offset (ΔV) and thus
 the error in the charge correction.
 
 To fix this, we can use the optional ``defect_region_radius`` or ``excluded_indices`` parameters in
 |DefectEntry| :meth:`~doped.core.DefectEntry.get_kumagai_correction()`, to exclude those
-points from the sampling. For ``defect_region_radius``, we can just set this to 8.75 Å here to avoid those 
+points from the sampling. For ``defect_region_radius``, we can just set this to 8.75 Å here to avoid those 
 sites in the defective layer. Often it may not be so simple to exclude the intra-layer sites in this way 
 (depending on the supercell), and so alternatively we can use ``excluded_indices`` for more fine-grained 
 control. As we can see in the structure image above, the `a` lattice vector is aligned along the 
@@ -262,6 +315,23 @@ Below are the two resulting charge correction plots (using ``defect_region_radiu
 .. image:: Images/Sb2Si2Te6_v_Sb_-3_eFNV_plot_no_intralayer.png
     :height: 320px
     :align: right
+
+.. tip::
+
+    In other cases, if the error in the finite-size corrections are too large, we may need to compute the 
+    given defect in a larger supercell. The stenciling functions in ``doped``, which allow the 
+    re-generation of (relaxed) defect structures in arbitrary supercells, can be very useful in these 
+    cases. See the :doc:`stenciling tutorial <stenciling_tutorial>` for examples and discussion.
+
+.. tip::
+
+    Given that the magnitude of finite-size effects can vary dramatically by direction in 
+    layered/2D/highly-anisotropic materials (as discussed here), often the optimal supercell for these 
+    cases can differ from that returned by the default supercell generation algorithm (which optimises the
+    minimum image distance for the minimum number of atoms), with e.g. a dielectric-weighted supercell 
+    generation approach often being more appropriate. See the 
+    :ref:`dielectric-weighted supercell generation section <advanced_analysis_tutorial:Dielectric-Weighted Supercell Generation>`
+    of the advanced analysis tutorial for an example and discussion.
 
 
 2D Materials and Surface Defects
@@ -334,8 +404,8 @@ the following section for an example of this analysis. The
 `easyunfold <https://smtg-bham.github.io/easyunfold/>`__ package for band structure unfolding can also be
 quite useful for extending this electronic structure analysis.
 
-The optional argument ``parse_projected_eigen`` in |DefectsParser| (``True`` by
-default) controls whether to load the projected eigenvalues & orbitals, which then allows
+The optional argument ``parse_projected_eigen`` in |DefectsParser| (``None`` by default, loading these if
+available) controls whether to load the projected eigenvalues & orbitals, which then allows
 :meth:`~doped.core.DefectEntry.get_eigenvalue_analysis` to be called -- returning information about the
 nature of the band edge and in-gap states, allowing defect states (and whether they are deep or
 shallow/PHS) to be automatically identified and characterised.
@@ -344,7 +414,7 @@ default). Note that for VASP to output the necessary data for this analysis, you
 include ``LORBIT > 10`` (to obtain the projected orbitals).
 
 In the examples below (both of which are shown in the
-`advanced analysis tutorial <https://doped.readthedocs.io/en/latest/advanced_analysis_tutorial.html#eigenvalue-electronic-structure-analysis>`__),
+:ref:`advanced analysis tutorial <advanced_analysis_tutorial:Eigenvalue / Electronic Structure Analysis>`),
 we plot the single particle levels for the
 `cadmium vacancy in CdTe <https://pubs.acs.org/doi/10.1021/acsenergylett.1c00380>`__ (`V`\ :sub:`Cd`) in each of
 its charge states (0, -1 and -2); calculated with spin-orbit coupling (SOC) and a 2x2x2 `k`-point mesh:
@@ -395,9 +465,9 @@ As discussed below, this is performed automatically in ``doped``.
     charge-carrier (electron/hole), :math:`\epsilon` is the total dielectric constant
     (:math:`\epsilon = \epsilon_{\text{ionic}} + \epsilon_{\infty}`) and ``Ry`` is the Rydberg constant
     (i.e. binding energy of an electron in a hydrogen atom; ~13.6 eV).
-    This formula is used in the :func:`~doped.analysis.shallow_dopant_binding_energy()` convenience
+    This formula is used in the :func:`~doped.thermodynamics.shallow_dopant_binding_energy()` convenience
     function, with example usage shown
-    `here in the advanced analysis tutorial <https://doped.readthedocs.io/en/latest/advanced_analysis_tutorial.html#estimate-dopant-acceptor-binding-energy>`__.
+    :ref:`here in the advanced analysis tutorial <advanced_analysis_tutorial:Estimate Dopant (Acceptor) Binding Energy>`.
     As shown in the tutorial example, this formula can also be used to estimate the Wannier-Mott exciton
     binding energy, when the reduced mass of the electron-hole pair is used for the effective mass.
 
@@ -420,7 +490,7 @@ supercells and plotting the charge density. Important terms include:
    PHS (but you should use your own judgement of course).
 4. ``Localized Orbital(s)``: Information about localised defect states, if present.
 
-Additionally, ``Index`` refers to the band/eigenvalue index in the DFT calculation, ``Energy`` is its
+Additionally, ``Index`` refers to the band/eigenvalue index in the QM/DFT calculation, ``Energy`` is its
 eigenvalue energy at the given ``K-point coords``, ``Orbitals`` lists the projected orbital contributions
 to that state, and ``OrbDiff`` is the normalised difference in projected orbital contributions to the
 VBM/CBM states between the bulk and defect supercells.
@@ -498,7 +568,7 @@ the band gap are omitted from plotting for clarity & accuracy.
 Density of States (DOS) Calculations
 ------------------------------------
 As discussed in the
-`thermodynamics & doping tutorial <https://doped.readthedocs.io/en/latest/thermodynamics_tutorial.html#doping-calculations>`__,
+:ref:`thermodynamics & doping tutorial <thermodynamics_tutorial:Doping Calculations>`,
 the electronic density of states (DOS) of the bulk material (provided as ``bulk_dos``) is required to
 determine carrier concentrations and thus (quasi-)equilibrium Fermi levels and defect concentrations under
 various conditions, along with the defect formation energies and other inputs.
@@ -511,20 +581,22 @@ The bulk DOS (``bulk_dos``) calculation should be a static calculation with the 
   and an accurate band gap.
 - Ideally tetrahedron smearing (``ISMEAR = -5`` in ``VASP``) for improved DOS convergence with respect to
   `k`-points.
-- Consistent DFT functional settings as used for the final bulk/defect supercell calculations (e.g. ``LHFCALC``,
+- Consistent QM/DFT functional settings as used for the final bulk/defect supercell calculations (e.g. ``LHFCALC``,
   ``AEXX``, ``LSORBIT`` etc).
 - The same host crystal structure used to generate the bulk/defect supercells, and same pseudopotentials
   (``POTCAR``\s in ``VASP``) used for the supercell calculations.
 
+See the
+:ref:`MgO GGA workflow tutorial <GGA_workflow_tutorial:8. Density of States (DOS)>`
+for an example of setting up a bulk DOS calculation.
+
 
 If there is a significant mismatch between the VBM eigenvalue or band gap of the bulk DOS (``bulk_dos``)
-and bulk/defect supercell calculations (stored as the 
-:attr:`~doped.thermodynamics.DefectThermodynamics.vbm`/ 
-:attr:`~doped.thermodynamics.DefectThermodynamics.gap` attributes of 
-|DefectThermodynamics|), this can lead to inaccuracies in the
-thermodynamics & concentration analyses. If ``doped`` detects this to be the case, it will throw a warning
-like: ``The band gap / VBM eigenvalue of the bulk DOS calculation (... eV) differs by >0.05 eV from
-DefectThermodynamics.vbm/gap...``.
+and bulk/defect supercell calculations (stored as the :attr:`~doped.thermodynamics.DefectThermodynamics.vbm`/
+:attr:`~doped.thermodynamics.DefectThermodynamics.band_gap` attributes of |DefectThermodynamics|), this can lead to
+inaccuracies in the thermodynamics & concentration analyses. If ``doped`` detects this to be the case, it will throw a
+warning like:
+``The band gap / VBM eigenvalue of the bulk DOS calculation (... eV) differs by >0.05 eV from DefectThermodynamics.vbm/gap...``.
 
 This can arise for a number of reasons:
 
@@ -549,7 +621,7 @@ This can arise for a number of reasons:
 
     - Assuming the `k`-point sampling of the DOS calculation is sufficiently dense, then the issue is just
       that the VBM eigenvalue and band gap of the bulk supercell calculation is not accurate. This can be
-      rectified by using the ``bulk_band_gap_vr`` option during defect parsing (see
+      rectified by using the ``bulk_band_gap_outputs`` option during defect parsing (see
       |DefectsParser| docstring) to set the bulk band gap and VBM eigenvalue to
       the correct values.
     - In this case, the absolute values of predictions should not be affected as the eigenvalue references
@@ -638,11 +710,13 @@ If you encounter defect states like these and/or suspect that alternative spin c
 possible, you should test the different possibilities by setting ``NUPDOWN`` (and possibly ``MAGMOM``,
 discussed below) accordingly – ideally performing the full structure-searching calculations for these
 species with these settings, as the potential energy surface can differ significantly under different spin
-states.
+states. In ``doped``, a ``NUPDOWN`` value set in ``user_incar_settings`` (e.g. ``{"NUPDOWN": 2}`` for a
+triplet state) is used for all supercells with the same electron number parity (even/odd), with the
+default (0 or 1) used otherwise (with a warning).
 
 .. note::
 
-    In general, it is best to explicitly specify the system spin state (i.e. with ``NUPDOWN``) in DFT
+    In general, it is best to explicitly specify the system spin state (i.e. with ``NUPDOWN``) in QM/DFT
     calculations, rather than leaving this as a free parameter, as not enforcing this constraint can often
     lead to erroneous and unphysical results in the form of partial orbital occupation and spins. This
     can occur because the DFT self-interaction error initially favours delocalisation of the unpaired
@@ -657,36 +731,41 @@ This tag is particularly important for magnetic materials (as discussed in the
 `Magnetism <https://shakenbreak.readthedocs.io/en/latest/Tips.html#magnetism>`__ section of the
 ``ShakeNBreak`` tips page), and can be useful if trying to favour a specific polaron/spin configuration
 (as briefly discussed at `this point <https://youtu.be/FWz7nm9qoNg?si=sOnJQ5b0tZ5WwNO-&t=6914>`__ in the
-YouTube defects tutorial). This tag can be set using the ``user_incar_settings`` parameter in the
-``doped.vasp`` classes, for which the python API helps streamline this process when setting ``MAGMOM``
-for multiple defects.
+old YouTube defects tutorial). This tag can be set using the ``user_incar_settings`` parameter in the
+``doped.io.vasp.inputs`` classes, for which the python API helps streamline this process when setting
+``MAGMOM`` for multiple defects.
 
 .. note::
 
-    For magnetic competing phases, the spin configuration should also be appropriately set. ``doped`` will
-    automatically set ``ISPIN=2`` (allowing spin polarisation) and ``NUPDOWN`` according to the
-    magnetization output from the ``Materials Project`` calculation of the competing phase, but ``MAGMOM``
-    (and possibly ``ISPIN``/``NUPDOWN``) may also need to be set to induce a specific spin configuration in
-    certain cases.
+    For magnetic competing phases, the spin configuration should also be appropriately set. ``doped`` uses
+    the primitive cell which retains the magnetic ordering of the ``Materials Project`` calculation of the
+    competing phase, and automatically sets ``ISPIN=2`` (allowing spin polarisation), ``MAGMOM`` (initial
+    site moments) and (for non-metals) ``NUPDOWN`` (total cell magnetisation) accordingly. However, these
+    may need to be adjusted to induce a specific spin configuration in certain cases -- e.g. if the
+    ``Materials Project`` magnetic ordering is not the ground state (``doped`` warns if the orderings of
+    the ``Materials Project`` r2SCAN and GGA(+U) calculations differ, common for antiferromagnets), or for
+    host structures supplied to ``CompetingPhases`` without ``magmom`` site properties (for which only
+    ``ISPIN``/``NUPDOWN`` are set, from the ``Materials Project`` total magnetization, so initial moments
+    are ferromagnetic (the ``VASP`` default), with a warning if the ``Materials Project`` host is
+    magnetic).
 
 When parsing defect calculations, ``doped`` will automatically extract the total magnetization from the
 ``VASP`` output files, in order to determine the spin multiplicity. This value is stored in
-the :attr:`~doped.core.DefectEntry.degeneracy_factors` |DefectEntry| attribute 
-(``DefectEntry.degeneracy_factors["spin degeneracy"]``, and printed in the 
-|DefectThermodynamics| 
+the :attr:`~doped.core.DefectEntry.degeneracy_factors` |DefectEntry| attribute
+(``DefectEntry.degeneracy_factors["spin degeneracy"]``, and printed in the |DefectThermodynamics|
 :meth:`~doped.thermodynamics.DefectThermodynamics.get_symmetries_and_degeneracies()` method) and used in
-thermodynamic analyses. See the :func:`~doped.utils.parsing.spin_degeneracy_from_vasprun()` function for 
+thermodynamic analyses. See the :func:`~doped.io.vasp.outputs.spin_degeneracy_from_vasprun()` function for 
 details.
 
 Symmetry Precision (``symprec``)
 --------------------------------
 When computing the symmetries of structures, a threshold parameter has to be set in order to distinguish
 structural/positional noise from distinct site differences. In ``doped`` as in ``spglib`` (and 
-``pymatgen``), this can be controlled with the ``symprec`` parameter (which can be set in
-|DefectsParser|, :class:`~doped.analysis.DefectParser`, all
-|DefectThermodynamics| symmetry/concentration functions,
+``pymatgen``), this can be controlled with the ``symprec`` parameter (see the :ref:`spglib definition
+<spglib:variables_symprec>`), which can be set in |DefectsParser|, :class:`~doped.parsing.DefectParser`,
+all |DefectThermodynamics| symmetry/concentration functions,
 :func:`~doped.utils.symmetry.get_orientational_degeneracy()`,
-:func:`~doped.utils.symmetry.point_symmetry_from_defect_entry()` and others).
+:func:`~doped.utils.symmetry.point_symmetry_from_defect_entry()` and others.
 
 By default, ``doped`` uses a value of ``symprec = 0.01`` for unrelaxed/bulk structures (matching the
 ``pymatgen`` default), and a larger ``symprec = 0.1`` for determining the point symmetries (and thus
@@ -705,8 +784,8 @@ etc.).
 .. note::
 
     Wyckoff letters for lattice sites can depend on the ordering of elements in the conventional standard
-    structure, for which doped uses the ``spglib`` convention (e.g. in the 
-    |DefectsGenerator| info output).
+    structure, for which doped uses the ``spglib`` :ref:`convention <spglib:def_standardized_unit_cell>`
+    (e.g. in the |DefectsGenerator| info output).
 
 .. note::
 
@@ -754,8 +833,8 @@ stages of the defect workflow, ``doped`` objects have been made fully serializab
 easily saved and (re-)loaded from compact, lightweight ``.json`` files. As demonstrated at
 various stages in the tutorials, this can be achieved using the ``dumpfn``/``loadfn`` functions from
 ``monty.serialization``, or with the :meth:`~doped.core.Defect.to_json()`/
-:meth:`~doped.core.Defect.from_json()` methods provided for the |Defect|, |DefectEntry|, |DefectsGenerator| 
-and |DefectThermodynamics| classes:
+:meth:`~doped.core.Defect.from_json()` methods provided for the |Defect|, |DefectEntry|, |DefectsGenerator|,
+|DefectThermodynamics|, |DefectsSet| and :class:`~doped.io.vasp.inputs.DefectRelaxSet` classes:
 
 .. code-block:: python
 
@@ -785,14 +864,17 @@ and |DefectThermodynamics| classes:
 In the typical defect calculation workflow with ``doped`` (exemplified in the tutorials), the following
 ``JSON`` files are automatically written to file:
 
-- The |DefectsGenerator| object or ``defect_entries`` dictionary that is input to
-  :class:`~doped.vasp.DefectsSet`, when writing ``VASP`` input files with
-  :class:`~doped.vasp.DefectsSet` :meth:`~doped.vasp.DefectsSet.write_files()` -- written to
-  ``output_path``. Additionally, for each calculation directory generated, the corresponding
-  |DefectEntry| object is written to a ``{DefectEntry.name}.json`` file in the directory 
-  so that all information on the generated defect structure, charge state etc. is preserved in the 
-  calculation directory.
-- The parsed defect entries dict (:attr:`~doped.analysis.DefectsParser.defect_dict`) when defect
+- |DefectsSet|, when writing ``VASP`` input files with
+  :meth:`~doped.io.vasp.inputs.DefectsSet.write_files()` -- written to a
+  ``{Host Chemical Formula}_DefectsSet.json.gz`` file in ``output_path``, preserving both the input
+  |DefectsGenerator| object (or ``defect_entries`` dictionary) and the ``VASP`` input settings used.
+  Additionally, for each defect folder generated, the corresponding |DefectEntry| object is written to a
+  ``{DefectEntry.name}_DefectEntry.json.gz`` file in that folder by default, so that all information on the
+  generated defect structure, charge state etc. is preserved alongside the calculation inputs.
+    - With ``relax_set_json = True``, the corresponding :class:`~doped.io.vasp.inputs.DefectRelaxSet` object
+      is also written to a ``{DefectEntry.name}_DefectRelaxSet.json.gz`` file in each defect folder,
+      preserving the full ``VASP`` input settings used.
+- The parsed defect entries dict (:attr:`~doped.parsing.DefectsParser.defect_dict`) when defect
   calculations are parsed with |DefectsParser| -- written to ``output_path``. The 
   JSON filename can be set with e.g. ``DefectsParser(json_filename="custom_name.json")``, but the default 
   is ``{Host Chemical Formula}_defect_dict.json.gz``.
@@ -816,9 +898,8 @@ Many analysis methods in ``doped`` return ``pandas`` ``DataFrame`` objects as th
 :meth:`~doped.thermodynamics.DefectThermodynamics.get_fermi_level_and_concentrations()`,
 :meth:`~doped.thermodynamics.DefectThermodynamics.get_dopability_limits()`,
 :meth:`~doped.thermodynamics.DefectThermodynamics.get_doping_windows()` and
-:meth:`~doped.thermodynamics.DefectThermodynamics.get_transition_levels()` methods for
-|DefectThermodynamics| objects, and the
-:attr:`~doped.chemical_potentials.CompetingPhasesAnalyzer.formation_energy_df` attribute and
+|get_TLs| methods for |DefectThermodynamics| objects, and the
+:meth:`~doped.chemical_potentials.CompetingPhasesAnalyzer.get_formation_energy_df()` method and
 :meth:`~doped.chemical_potentials.CompetingPhasesAnalyzer.calculate_chempots()` method for
 |CompetingPhasesAnalyzer|. As mentioned in the tutorials, these
 ``DataFrame`` objects can be output to ``csv`` (or ``json``, ``xlsx`` etc., see the ``pandas`` API docs
@@ -832,9 +913,10 @@ Many analysis methods in ``doped`` return ``pandas`` ``DataFrame`` objects as th
 
 These ``csv`` files can easily be used as data tables when writing up results, by directly importing to
 Microsoft Word or converting to LaTeX format using `Tables Generator <https://www.tablesgenerator.com>`__.
-|CompetingPhasesAnalyzer| can also be reinitialised from a saved ``csv``
-formation energies file with the :meth:`~doped.chemical_potentials.CompetingPhasesAnalyzer.from_csv()` 
-method.
+|CompetingPhasesAnalyzer| objects can also be saved to and reloaded from JSON with the ``save()`` and ``load()`` methods
+(inherited from ``monty``'s ``MSONable``), or with ``dumpfn()``/``loadfn()`` from ``monty.serialization``, or converted
+to/from dict with :meth:`~doped.chemical_potentials.CompetingPhasesAnalyzer.as_dict()` /
+:meth:`~doped.chemical_potentials.CompetingPhasesAnalyzer.from_dict()`.
 
 .. note::
 

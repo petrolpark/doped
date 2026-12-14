@@ -10,9 +10,11 @@ import gzip
 import os
 import random
 import sys
+import tempfile
 import unittest
 import warnings
 from io import StringIO
+from queue import SimpleQueue
 from unittest.mock import patch
 
 import numpy as np
@@ -21,20 +23,21 @@ from ase.build import bulk, make_supercell
 from monty.json import MontyDecoder
 from monty.serialization import dumpfn, loadfn
 from pymatgen.analysis.defects.core import DefectType
-from pymatgen.analysis.structure_matcher import ElementComparator
+from pymatgen.core.entries import ComputedStructureEntry
 from pymatgen.core.lattice import Lattice
-from pymatgen.core.structure import Species
+from pymatgen.core.structure import DummySpecies, Species
 from pymatgen.core.surface import SlabGenerator
-from pymatgen.entries.computed_entries import ComputedStructureEntry
 from pymatgen.io.vasp import Poscar
 from test_utils import (
     EXAMPLE_DIR,
     _compare_attributes,
     _compare_prim_interstitial_coords,
-    _potcars_available,
     _print_warning_info,
+    _run_func_and_capture_stdout_warnings,
+    _run_heavy_tests,
     data_dir,
     if_present_rm,
+    vasp_data_dir,
 )
 
 from doped.core import (
@@ -44,18 +47,30 @@ from doped.core import (
     Substitution,
     Vacancy,
     _falling_back_to_common_oxi_states_warning,
+    _guess_and_set_struct_oxi_states,
+    _guess_and_set_struct_oxi_states_icsd_prob,
+    _guess_and_set_struct_oxi_states_icsd_prob_process,
 )
-from doped.generation import DefectsGenerator, get_defect_name_from_entry
-from doped.utils.efficiency import PeriodicSite, SpacegroupAnalyzer, Structure, StructureMatcher
+from doped.generation import (
+    DefectsGenerator,
+    _element_sort_func,
+    get_bond_centre_sites,
+    get_defect_name_from_defect,
+    get_defect_name_from_entry,
+    get_interstitial_sites,
+)
+from doped.io.vasp.inputs import DefectsSet
+from doped.utils.efficiency import PeriodicSite, SpacegroupAnalyzer, Structure, StructureMatcher_scan_stol
 from doped.utils.supercells import get_min_image_distance, min_dist
 from doped.utils.symmetry import (
     get_BCS_conventional_structure,
+    get_min_dist_between_equiv_sites,
     get_spglib_conv_structure,
-    summed_rms_dist,
+    group_order_from_schoenflies,
+    summed_dist,
     swap_axes,
     translate_structure,
 )
-from doped.vasp import DefectsSet
 
 default_supercell_gen_kwargs = {
     "min_image_distance": 10.0,  # same as current pymatgen-analysis-defects `min_length` ( = 10)
@@ -66,16 +81,19 @@ default_supercell_gen_kwargs = {
 }
 
 
-def _check_defect_entry(defect_entry, defect_name, defect_gen, charge_states_removed=False):
+def _check_defect_entry(
+    defect_entry,
+    defect_name,
+    defect_gen,
+    oriented_conv_structure,
+    charge_states_removed=False,
+):
     print(f"Checking DefectEntry {defect_name} attributes")
     assert defect_entry.name == defect_name
     assert defect_entry.charge_state == int(defect_name.split("_")[-1])
     assert defect_entry.wyckoff
     assert defect_entry.defect
     assert defect_entry.defect.wyckoff == defect_entry.wyckoff
-    # Commenting out as confirmed works but slows down tests (tested elsewhere):
-    # assert get_defect_name_from_entry(defect_entry) == get_defect_name_from_defect(
-    # defect_entry.defect)
     assert np.array_equal(defect_entry.defect.conv_cell_frac_coords, defect_entry.conv_cell_frac_coords)
     assert np.allclose(
         defect_entry.sc_entry.structure.lattice.matrix,
@@ -83,14 +101,42 @@ def _check_defect_entry(defect_entry, defect_name, defect_gen, charge_states_rem
     )
 
     # only run more intensive checks on neutral entries, as charged entries are just copies of this
-    if defect_entry.charge_state == 0 and "Co1 H12 Br2 O6" not in defect_gen.primitive_structure.formula:
-        struc_wout_oxi = defect_gen.primitive_structure.copy()
-        struc_wout_oxi.remove_oxidation_states()
-        sga = SpacegroupAnalyzer(struc_wout_oxi)
-        conventional_structure, conv_sga = get_spglib_conv_structure(sga)
-        reoriented_conv_structure = swap_axes(
-            conventional_structure, defect_gen._BilbaoCS_conv_cell_vector_mapping
+    if defect_entry.charge_state == 0:
+        # test defect name re-determination, with relaxed & unrelaxed symmetry determination (fine even in
+        # periodicity-breaking supercells, via local isometry analyses in
+        # ``point_symmetry_from_defect_entry``); for defective host supercells, ``doped`` detects when the
+        # local analysis is unreliable, warning and falling back to the global configuration symmetry of
+        # the defect supercell (which can exceed the site symmetry) -- see its docstring:
+        with warnings.catch_warnings(record=True) as w:
+            relaxed_defect_name = get_defect_name_from_entry(defect_entry)
+            unrelaxed_defect_name = get_defect_name_from_entry(defect_entry, relaxed=False)
+            assert unrelaxed_defect_name == get_defect_name_from_defect(defect_entry.defect)
+        _print_warning_info(w)
+        allowed_warning_substrings = ["cannot be determined from the local environment"]
+        if get_min_image_distance(defect_gen.bulk_supercell) < 8:  # the supercell-too-small warning
+            # legitimately fires for deliberately-tiny test cells (e.g. the 5.11 Å min-image AgCu cell)
+            allowed_warning_substrings.append(
+                "The supercell is too small for the defect local environment"
+            )
+        host_symmetry_breaking = defect_entry.calculation_metadata.get(
+            "host symmetry breaking beyond local radius"
         )
+        assert bool(host_symmetry_breaking) == any(
+            "beyond the local symmetry analysis radius" in str(warning.message) for warning in w
+        )  # flag & warning in tandem, only for defective host supercells
+        if host_symmetry_breaking:
+            allowed_warning_substrings.append("beyond the local symmetry analysis radius")
+        if relaxed_defect_name != unrelaxed_defect_name:  # only w/flagged defective-host entries where...
+            assert host_symmetry_breaking  # ...the configuration symmetry strictly exceeds site symmetry:
+            assert group_order_from_schoenflies(
+                relaxed_defect_name.split("_")[-2]
+            ) > group_order_from_schoenflies(unrelaxed_defect_name.split("_")[-2])
+        assert not [
+            warning
+            for warning in w
+            if not any(substring in str(warning.message) for substring in allowed_warning_substrings)
+        ]
+
         assert np.allclose(
             defect_entry.conventional_structure.lattice.matrix,
             defect_entry.defect.conventional_structure.lattice.matrix,
@@ -98,14 +144,21 @@ def _check_defect_entry(defect_entry, defect_name, defect_gen, charge_states_rem
         )
         assert np.allclose(
             np.abs(defect_entry.conventional_structure.lattice.matrix),
-            np.abs(reoriented_conv_structure.lattice.matrix),
+            np.abs(oriented_conv_structure.lattice.matrix),
             atol=1e-3,
         )  # may also have multiplied axes by -1 to get a positive determinant
         # test no unwanted structure reordering
         for structure in [
-            defect_entry.defect_supercell,
-            defect_entry.bulk_supercell,
-            defect_entry.sc_entry.structure,
+            *(
+                [
+                    defect_entry.defect_supercell,
+                    defect_entry.bulk_supercell,
+                    defect_entry.sc_entry.structure,
+                ]
+                if defect_gen.generate_supercell
+                else []  # input structure used directly as supercell (``generate_supercell=False``)
+                # can be unordered (e.g. interleaved species), which is preserved by design
+            ),
             defect_entry.conventional_structure,
         ]:
             assert len(Poscar(structure).site_symbols) == len(
@@ -150,9 +203,7 @@ def _check_defect_entry(defect_entry, defect_name, defect_gen, charge_states_rem
             # test multiplicity functions:
             print(len(defect_entry.defect.equivalent_sites), defect_entry.defect.multiplicity)
             assert len(defect_entry.defect.equivalent_sites) == defect_entry.defect.multiplicity
-            assert defect_entry.defect.multiplicity == defect_entry.defect.get_multiplicity(
-                primitive_structure=defect_gen.primitive_structure,
-            )
+            assert defect_entry.defect.multiplicity == defect_entry.defect.get_multiplicity()
             from pymatgen.analysis.defects.core import Substitution as pmg_Substitution
             from pymatgen.analysis.defects.core import Vacancy as pmg_Vacancy
 
@@ -160,14 +211,13 @@ def _check_defect_entry(defect_entry, defect_name, defect_gen, charge_states_rem
                 DefectType.Vacancy: pmg_Vacancy,
                 DefectType.Substitution: pmg_Substitution,
             }
-            # test that custom doped multiplicity function matches pymatgen function (which is only
-            # defined for Vacancies/Substitutions, and fails with periodicity-breaking cells (but
-            # don't have them here with _generated_ defects)
+            # test that custom doped multiplicity function matches pymatgen function (which is only defined
+            # for Vacancies/Substitutions, and fails with periodicity-breaking cells (but don't have them
+            # here with _generated_ defects, where we use the primitive cell for Defect.structure):
             if defect_entry.defect.defect_type in defect_type_dict:
-                assert defect_type_dict[defect_entry.defect.defect_type].get_multiplicity(
-                    defect_entry.defect
-                ) == defect_entry.defect.get_multiplicity(
-                    primitive_structure=defect_gen.primitive_structure,
+                assert (
+                    defect_type_dict[defect_entry.defect.defect_type].get_multiplicity(defect_entry.defect)
+                    == defect_entry.defect.get_multiplicity()
                 )
 
             # now we fold down to primitive to calculate the multiplicity, which avoids issues with
@@ -184,9 +234,7 @@ def _check_defect_entry(defect_entry, defect_name, defect_gen, charge_states_rem
             assert supercell_defect.multiplicity == defect_entry.defect.multiplicity * round(
                 len(defect_entry.bulk_supercell) / len(defect_entry.defect.structure)
             )
-            assert supercell_defect.multiplicity == supercell_defect.get_multiplicity(
-                primitive_structure=defect_gen.primitive_structure,
-            )
+            assert supercell_defect.multiplicity == supercell_defect.get_multiplicity()
             assert defect_entry.defect.site in defect_entry.defect.equivalent_sites
 
             if (
@@ -194,16 +242,15 @@ def _check_defect_entry(defect_entry, defect_name, defect_gen, charge_states_rem
                 and defect_gen.primitive_structure.composition.get_reduced_formula_and_factor(
                     iupac_ordering=True
                 )[0]
-                not in [
-                    "SiSbTe3",
+                not in [  # skip periodicity-breaking cases with pymatgen methods (which don't account for
+                    "SiSbTe3",  # this, while doped does)
                     "Ag2Se",
                     "Ga2O3",  # used in test_complexes.py
                 ]
-            ):  # periodicity-breaking cases
-                assert defect_type_dict[supercell_defect.defect_type].get_multiplicity(
-                    supercell_defect
-                ) == supercell_defect.get_multiplicity(
-                    primitive_structure=defect_gen.primitive_structure,
+            ):
+                assert (
+                    defect_type_dict[supercell_defect.defect_type].get_multiplicity(supercell_defect)
+                    == supercell_defect.get_multiplicity()
                 )
 
             assert np.allclose(
@@ -244,7 +291,7 @@ def _check_defect_entry(defect_entry, defect_name, defect_gen, charge_states_rem
             )
             nn_distances = np.array([nn.distance_from_point(equiv_site.coords) for nn in nearest_atoms])
             if len(nn_distances[nn_distances > 0.01]) == 0:
-                # no NNs within 5 Å, expand search to max lattice vector to ensure at least one NN:
+                # no NNs within 5 Å, expand search to max lattice vector to ensure at least one NN:
                 nearest_atoms = defect_entry.defect.structure.get_sites_in_sphere(
                     equiv_site.coords,
                     max(defect_entry.defect.structure.lattice.abc) + 0.1,
@@ -325,18 +372,12 @@ def _check_defect_entry(defect_entry, defect_name, defect_gen, charge_states_rem
 
 class DefectsGeneratorTest(unittest.TestCase):
     def setUp(self):
-        # don't run heavy tests on GH Actions, these are run locally (too slow without multiprocessing etc)
-        self.heavy_tests = bool(_potcars_available())
-
-        self.CdTe_data_dir = os.path.join(data_dir, "CdTe")
+        self.CdTe_data_dir = os.path.join(vasp_data_dir, "CdTe")
         self.prim_cdte = Structure.from_file(f"{EXAMPLE_DIR}/CdTe/relaxed_primitive_POSCAR")
         sga = SpacegroupAnalyzer(self.prim_cdte)
         self.conv_cdte = sga.get_conventional_standard_structure()
         self.fd_up_sc_entry = ComputedStructureEntry(self.conv_cdte, 420, correction=0.0)  # for testing
         # in _check_editing_defect_gen() later
-        self.structure_matcher = StructureMatcher(
-            comparator=ElementComparator()
-        )  # ignore oxidation states
         self.CdTe_bulk_supercell = self.conv_cdte * 2 * np.eye(3)
         self.CdTe_defect_gen_string = (
             "DefectsGenerator for input composition CdTe, space group F-43m with 50 defect entries "
@@ -431,7 +472,7 @@ O_i_D4h          [0,-1,-2]              [0.000,0.000,0.500]  2b
 
         self.lmno_primitive = Structure.from_file(f"{data_dir}/Li2Mn3NiO8_POSCAR")
         self.lmno_defect_gen_string = (
-            "DefectsGenerator for input composition Li2Mn3NiO8, space group P4_332 with 167 defect "
+            "DefectsGenerator for input composition Li2Mn3NiO8, space group P4_332 with 182 defect "
             "entries created."
         )
         self.lmno_defect_gen_info = (
@@ -465,24 +506,28 @@ Interstitials    Guessed Charges    Conv. Cell Coords    Wyckoff
 ---------------  -----------------  -------------------  ---------
 Li_i_C1_Ni1.82   [+1,0]             [0.021,0.278,0.258]  24e
 Li_i_C1_O1.78    [+1,0]             [0.233,0.492,0.492]  24e
-Li_i_C2          [+1,0]             [0.074,0.375,0.324]  12d
+Li_i_C2_Li1.84   [+1,0]             [0.073,0.177,0.125]  12d
+Li_i_C2_Li1.87   [+1,0]             [0.375,0.410,0.161]  12d
+Li_i_C2_Li1.89   [+1,0]             [0.074,0.375,0.324]  12d
 Li_i_C3          [+1,0]             [0.497,0.497,0.497]  8c
-Li_i_D3          [+1,0]             [0.125,0.125,0.125]  4a
 Mn_i_C1_Ni1.82   [+4,+3,+2,+1,0]    [0.021,0.278,0.258]  24e
 Mn_i_C1_O1.78    [+4,+3,+2,+1,0]    [0.233,0.492,0.492]  24e
-Mn_i_C2          [+4,+3,+2,+1,0]    [0.074,0.375,0.324]  12d
+Mn_i_C2_Li1.84   [+4,+3,+2,+1,0]    [0.073,0.177,0.125]  12d
+Mn_i_C2_Li1.87   [+4,+3,+2,+1,0]    [0.375,0.410,0.161]  12d
+Mn_i_C2_Li1.89   [+4,+3,+2,+1,0]    [0.074,0.375,0.324]  12d
 Mn_i_C3          [+4,+3,+2,+1,0]    [0.497,0.497,0.497]  8c
-Mn_i_D3          [+4,+3,+2,+1,0]    [0.125,0.125,0.125]  4a
 Ni_i_C1_Ni1.82   [+4,+3,+2,+1,0]    [0.021,0.278,0.258]  24e
 Ni_i_C1_O1.78    [+4,+3,+2,+1,0]    [0.233,0.492,0.492]  24e
-Ni_i_C2          [+4,+3,+2,+1,0]    [0.074,0.375,0.324]  12d
+Ni_i_C2_Li1.84   [+4,+3,+2,+1,0]    [0.073,0.177,0.125]  12d
+Ni_i_C2_Li1.87   [+4,+3,+2,+1,0]    [0.375,0.410,0.161]  12d
+Ni_i_C2_Li1.89   [+4,+3,+2,+1,0]    [0.074,0.375,0.324]  12d
 Ni_i_C3          [+4,+3,+2,+1,0]    [0.497,0.497,0.497]  8c
-Ni_i_D3          [+4,+3,+2,+1,0]    [0.125,0.125,0.125]  4a
 O_i_C1_Ni1.82    [0,-1,-2]          [0.021,0.278,0.258]  24e
 O_i_C1_O1.78     [0,-1,-2]          [0.233,0.492,0.492]  24e
-O_i_C2           [0,-1,-2]          [0.074,0.375,0.324]  12d
+O_i_C2_Li1.84    [0,-1,-2]          [0.073,0.177,0.125]  12d
+O_i_C2_Li1.87    [0,-1,-2]          [0.375,0.410,0.161]  12d
+O_i_C2_Li1.89    [0,-1,-2]          [0.074,0.375,0.324]  12d
 O_i_C3           [0,-1,-2]          [0.497,0.497,0.497]  8c
-O_i_D3           [0,-1,-2]          [0.125,0.125,0.125]  4a
 \n"""
             "The number in the Wyckoff label is the site multiplicity/degeneracy of that defect in the "
             "conventional ('conv.') unit cell, which comprises 4 formula unit(s) of Li2Mn3NiO8.\n"
@@ -490,8 +535,7 @@ O_i_D3           [0,-1,-2]          [0.125,0.125,0.125]  4a
 
         self.non_diagonal_ZnS = Structure.from_file(f"{data_dir}/non_diagonal_ZnS_supercell_POSCAR")
         self.zns_defect_gen_string = (
-            "DefectsGenerator for input composition ZnS, space group F-43m with 44 defect entries "
-            "created."
+            "DefectsGenerator for input composition ZnS, space group F-43m with 44 defect entries created."
         )
         self.zns_defect_gen_info = (
             """Vacancies    Guessed Charges    Conv. Cell Coords    Wyckoff
@@ -575,7 +619,7 @@ v_Cd_C3v_Cd2.71               [+1,0,-1]          [0.000,0.000,0.458]  3a
 v_Cd_C3v_Te2.83Cd4.25         [+1,0,-1]          [0.000,0.000,0.333]  3a
 v_Cd_C3v_Te2.83Cd4.62Te5.42a  [+1,0,-1]          [0.000,0.000,0.000]  3a
 v_Cd_C3v_Te2.83Cd4.62Te5.42b  [+1,0,-1]          [0.000,0.000,0.667]  3a
-v_Cd_Cs_Cd2.71                [+1,0,-1]          [0.222,0.111,0.444]  9b
+v_Cd_Cs_Cd2.71                [+1,0,-1]          [0.222,0.445,0.111]  9b
 v_Cd_Cs_Te2.83Cd4.25          [+1,0,-1]          [0.111,0.555,0.222]  9b
 v_Cd_Cs_Te2.83Cd4.62Cd5.36    [+1,0,-1]          [0.555,0.111,0.111]  9b
 v_Cd_Cs_Te2.83Cd4.62Te5.42a   [+1,0,-1]          [0.222,0.111,0.111]  9b
@@ -590,7 +634,7 @@ v_Te_Cs_Cd2.83Cd4.25          [+1,0,-1]          [0.222,0.111,0.361]  9b
 v_Te_Cs_Cd2.83Te4.62Cd5.36    [+1,0,-1]          [0.111,0.222,0.139]  9b
 v_Te_Cs_Cd2.83Te4.62Cd5.42a   [+1,0,-1]          [0.222,0.111,0.028]  9b
 v_Te_Cs_Cd2.83Te4.62Cd5.42b   [+1,0,-1]          [0.445,0.222,0.139]  9b
-v_Te_Cs_Cd2.83Te4.62Cd5.42c   [+1,0,-1]          [0.556,0.111,0.028]  9b
+v_Te_Cs_Cd2.83Te4.62Cd5.42c   [+1,0,-1]          [0.555,0.111,0.028]  9b
 
 Substitutions                  Guessed Charges        Conv. Cell Coords    Wyckoff
 -----------------------------  ---------------------  -------------------  ---------
@@ -603,13 +647,13 @@ Cd_Te_Cs_Cd2.83Cd4.25          [+2,+1,0,-1]           [0.222,0.111,0.361]  9b
 Cd_Te_Cs_Cd2.83Te4.62Cd5.36    [+2,+1,0,-1]           [0.111,0.222,0.139]  9b
 Cd_Te_Cs_Cd2.83Te4.62Cd5.42a   [+2,+1,0,-1]           [0.222,0.111,0.028]  9b
 Cd_Te_Cs_Cd2.83Te4.62Cd5.42b   [+2,+1,0,-1]           [0.445,0.222,0.139]  9b
-Cd_Te_Cs_Cd2.83Te4.62Cd5.42c   [+2,+1,0,-1]           [0.556,0.111,0.028]  9b
+Cd_Te_Cs_Cd2.83Te4.62Cd5.42c   [+2,+1,0,-1]           [0.555,0.111,0.028]  9b
 Te_Cd_C1                       [+4,+3,+2,+1,0,-1,-2]  [0.333,0.333,0.333]  18c
 Te_Cd_C3v_Cd2.71               [+4,+3,+2,+1,0,-1,-2]  [0.000,0.000,0.458]  3a
 Te_Cd_C3v_Te2.83Cd4.25         [+4,+3,+2,+1,0,-1,-2]  [0.000,0.000,0.333]  3a
 Te_Cd_C3v_Te2.83Cd4.62Te5.42a  [+4,+3,+2,+1,0,-1,-2]  [0.000,0.000,0.000]  3a
 Te_Cd_C3v_Te2.83Cd4.62Te5.42b  [+4,+3,+2,+1,0,-1,-2]  [0.000,0.000,0.667]  3a
-Te_Cd_Cs_Cd2.71                [+4,+3,+2,+1,0,-1,-2]  [0.222,0.111,0.444]  9b
+Te_Cd_Cs_Cd2.71                [+4,+3,+2,+1,0,-1,-2]  [0.222,0.445,0.111]  9b
 Te_Cd_Cs_Te2.83Cd4.25          [+4,+3,+2,+1,0,-1,-2]  [0.111,0.555,0.222]  9b
 Te_Cd_Cs_Te2.83Cd4.62Cd5.36    [+4,+3,+2,+1,0,-1,-2]  [0.555,0.111,0.111]  9b
 Te_Cd_Cs_Te2.83Cd4.62Te5.42a   [+4,+3,+2,+1,0,-1,-2]  [0.222,0.111,0.111]  9b
@@ -624,10 +668,10 @@ Cd_i_C1_Cd2.71Te2.71Cd4.25a   [+2,+1,0]              [0.167,0.167,0.292]  18c
 Cd_i_C1_Cd2.71Te2.71Cd4.25b   [+2,+1,0]              [0.333,0.333,0.125]  18c
 Cd_i_C1_Cd2.71Te2.71Cd4.25c   [+2,+1,0]              [0.167,0.167,0.625]  18c
 Cd_i_C1_Cd2.71Te2.71Cd4.25d   [+2,+1,0]              [0.167,0.167,0.958]  18c
-Cd_i_C1_Cd2.71Te2.71Cd4.25e   [+2,+1,0]              [0.055,0.278,0.070]  18c
+Cd_i_C1_Cd2.71Te2.71Cd4.25e   [+2,+1,0]              [0.056,0.278,0.070]  18c
 Cd_i_C1_Cd2.71Te2.71Cd4.25f   [+2,+1,0]              [0.278,0.056,0.181]  18c
 Cd_i_C1_Cd2.71Te2.71Cd4.25g   [+2,+1,0]              [0.389,0.111,0.069]  18c
-Cd_i_C1_Cd2.71Te2.71Cd4.25h   [+2,+1,0]              [0.444,0.056,0.181]  18c
+Cd_i_C1_Cd2.71Te2.71Cd4.25h   [+2,+1,0]              [0.445,0.056,0.181]  18c
 Cd_i_C1_Cd2.83                [+2,+1,0]              [0.333,0.333,0.083]  18c
 Cd_i_C1_Te2.83                [+2,+1,0]              [0.333,0.333,0.167]  18c
 Cd_i_C3v_Cd2.71Te2.71Cd4.25a  [+2,+1,0]              [0.000,0.000,0.125]  3a
@@ -647,14 +691,14 @@ Cd_i_Cs_Cd2.71Te2.71Cd4.25h   [+2,+1,0]              [0.111,0.222,0.347]  9b
 Cd_i_Cs_Cd2.71Te2.71Cd4.25i   [+2,+1,0]              [0.445,0.222,0.014]  9b
 Cd_i_Cs_Cd2.71Te2.71Cd4.25j   [+2,+1,0]              [0.222,0.445,0.236]  9b
 Cd_i_Cs_Cd2.71Te2.71Cd4.25k   [+2,+1,0]              [0.555,0.111,0.236]  9b
-Cd_i_Cs_Cd2.71Te2.71Cd4.25l   [+2,+1,0]              [0.555,0.278,0.069]  9b
+Cd_i_Cs_Cd2.71Te2.71Cd4.25l   [+2,+1,0]              [0.556,0.278,0.069]  9b
 Cd_i_Cs_Cd2.71Te2.71Cd4.25m   [+2,+1,0]              [0.611,0.222,0.180]  9b
 Cd_i_Cs_Cd2.83Te3.27Cd3.56    [+2,+1,0]              [0.222,0.445,0.195]  9b
 Cd_i_Cs_Cd2.83Te3.27Cd5.42a   [+2,+1,0]              [0.222,0.111,0.194]  9b
 Cd_i_Cs_Cd2.83Te3.27Cd5.42b   [+2,+1,0]              [0.111,0.222,0.306]  9b
 Cd_i_Cs_Cd2.83Te3.27Cd5.42c   [+2,+1,0]              [0.444,0.222,0.306]  9b
 Cd_i_Cs_Cd2.83Te3.27Cd5.42d   [+2,+1,0]              [0.555,0.111,0.195]  9b
-Cd_i_Cs_Cd2.83Te3.27Cd5.42e   [+2,+1,0]              [0.111,0.556,0.306]  9b
+Cd_i_Cs_Cd2.83Te3.27Cd5.42e   [+2,+1,0]              [0.111,0.555,0.306]  9b
 Cd_i_Cs_Te2.83Cd3.27Cd3.56    [+2,+1,0]              [0.111,0.222,0.389]  9b
 Cd_i_Cs_Te2.83Cd3.27Te5.42a   [+2,+1,0]              [0.111,0.222,0.056]  9b
 Cd_i_Cs_Te2.83Cd3.27Te5.42b   [+2,+1,0]              [0.222,0.111,0.278]  9b
@@ -667,10 +711,10 @@ Te_i_C1_Cd2.71Te2.71Cd4.25a   [+4,+3,+2,+1,0,-1,-2]  [0.167,0.167,0.292]  18c
 Te_i_C1_Cd2.71Te2.71Cd4.25b   [+4,+3,+2,+1,0,-1,-2]  [0.333,0.333,0.125]  18c
 Te_i_C1_Cd2.71Te2.71Cd4.25c   [+4,+3,+2,+1,0,-1,-2]  [0.167,0.167,0.625]  18c
 Te_i_C1_Cd2.71Te2.71Cd4.25d   [+4,+3,+2,+1,0,-1,-2]  [0.167,0.167,0.958]  18c
-Te_i_C1_Cd2.71Te2.71Cd4.25e   [+4,+3,+2,+1,0,-1,-2]  [0.055,0.278,0.070]  18c
+Te_i_C1_Cd2.71Te2.71Cd4.25e   [+4,+3,+2,+1,0,-1,-2]  [0.056,0.278,0.070]  18c
 Te_i_C1_Cd2.71Te2.71Cd4.25f   [+4,+3,+2,+1,0,-1,-2]  [0.278,0.056,0.181]  18c
 Te_i_C1_Cd2.71Te2.71Cd4.25g   [+4,+3,+2,+1,0,-1,-2]  [0.389,0.111,0.069]  18c
-Te_i_C1_Cd2.71Te2.71Cd4.25h   [+4,+3,+2,+1,0,-1,-2]  [0.444,0.056,0.181]  18c
+Te_i_C1_Cd2.71Te2.71Cd4.25h   [+4,+3,+2,+1,0,-1,-2]  [0.445,0.056,0.181]  18c
 Te_i_C1_Cd2.83                [+4,+3,+2,+1,0,-1,-2]  [0.333,0.333,0.083]  18c
 Te_i_C1_Te2.83                [+4,+3,+2,+1,0,-1,-2]  [0.333,0.333,0.167]  18c
 Te_i_C3v_Cd2.71Te2.71Cd4.25a  [+4,+3,+2,+1,0,-1,-2]  [0.000,0.000,0.125]  3a
@@ -690,14 +734,14 @@ Te_i_Cs_Cd2.71Te2.71Cd4.25h   [+4,+3,+2,+1,0,-1,-2]  [0.111,0.222,0.347]  9b
 Te_i_Cs_Cd2.71Te2.71Cd4.25i   [+4,+3,+2,+1,0,-1,-2]  [0.445,0.222,0.014]  9b
 Te_i_Cs_Cd2.71Te2.71Cd4.25j   [+4,+3,+2,+1,0,-1,-2]  [0.222,0.445,0.236]  9b
 Te_i_Cs_Cd2.71Te2.71Cd4.25k   [+4,+3,+2,+1,0,-1,-2]  [0.555,0.111,0.236]  9b
-Te_i_Cs_Cd2.71Te2.71Cd4.25l   [+4,+3,+2,+1,0,-1,-2]  [0.555,0.278,0.069]  9b
+Te_i_Cs_Cd2.71Te2.71Cd4.25l   [+4,+3,+2,+1,0,-1,-2]  [0.556,0.278,0.069]  9b
 Te_i_Cs_Cd2.71Te2.71Cd4.25m   [+4,+3,+2,+1,0,-1,-2]  [0.611,0.222,0.180]  9b
 Te_i_Cs_Cd2.83Te3.27Cd3.56    [+4,+3,+2,+1,0,-1,-2]  [0.222,0.445,0.195]  9b
 Te_i_Cs_Cd2.83Te3.27Cd5.42a   [+4,+3,+2,+1,0,-1,-2]  [0.222,0.111,0.194]  9b
 Te_i_Cs_Cd2.83Te3.27Cd5.42b   [+4,+3,+2,+1,0,-1,-2]  [0.111,0.222,0.306]  9b
 Te_i_Cs_Cd2.83Te3.27Cd5.42c   [+4,+3,+2,+1,0,-1,-2]  [0.444,0.222,0.306]  9b
 Te_i_Cs_Cd2.83Te3.27Cd5.42d   [+4,+3,+2,+1,0,-1,-2]  [0.555,0.111,0.195]  9b
-Te_i_Cs_Cd2.83Te3.27Cd5.42e   [+4,+3,+2,+1,0,-1,-2]  [0.111,0.556,0.306]  9b
+Te_i_Cs_Cd2.83Te3.27Cd5.42e   [+4,+3,+2,+1,0,-1,-2]  [0.111,0.555,0.306]  9b
 Te_i_Cs_Te2.83Cd3.27Cd3.56    [+4,+3,+2,+1,0,-1,-2]  [0.111,0.222,0.389]  9b
 Te_i_Cs_Te2.83Cd3.27Te5.42a   [+4,+3,+2,+1,0,-1,-2]  [0.111,0.222,0.056]  9b
 Te_i_Cs_Te2.83Cd3.27Te5.42b   [+4,+3,+2,+1,0,-1,-2]  [0.222,0.111,0.278]  9b
@@ -722,16 +766,16 @@ v_C_C1_C1.54C2.52C2.95e   [+1,0,-1,-2,-3,-4]  [0.333,0.333,0.111]  18c
 v_C_C1_C1.54C2.52C2.95f   [+1,0,-1,-2,-3,-4]  [0.167,0.167,0.444]  18c
 v_C_C1_C1.54C2.52C2.95g   [+1,0,-1,-2,-3,-4]  [0.167,0.167,0.694]  18c
 v_C_C1_C1.54C2.52C2.95h   [+1,0,-1,-2,-3,-4]  [0.167,0.167,0.778]  18c
-v_C_C1_C1.54C2.52C2.95i   [+1,0,-1,-2,-3,-4]  [0.056,0.278,0.000]  18c
+v_C_C1_C1.54C2.52C2.95i   [+1,0,-1,-2,-3,-4]  [0.055,0.278,0.000]  18c
 v_C_C1_C1.54C2.52C2.95j   [+1,0,-1,-2,-3,-4]  [0.278,0.056,0.139]  18c
-v_C_C1_C1.54C2.52C2.95k   [+1,0,-1,-2,-3,-4]  [0.056,0.278,0.250]  18c
+v_C_C1_C1.54C2.52C2.95k   [+1,0,-1,-2,-3,-4]  [0.055,0.278,0.250]  18c
 v_C_C1_C1.54C2.52C2.95l   [+1,0,-1,-2,-3,-4]  [0.389,0.111,0.000]  18c
 v_C_C1_C1.54C2.52C2.95m   [+1,0,-1,-2,-3,-4]  [0.111,0.389,0.139]  18c
 v_C_C1_C1.54C2.52C2.95n   [+1,0,-1,-2,-3,-4]  [0.056,0.278,0.333]  18c
 v_C_C1_C1.54C2.52C2.95o   [+1,0,-1,-2,-3,-4]  [0.111,0.389,0.222]  18c
-v_C_C1_C1.54C2.52C2.95p   [+1,0,-1,-2,-3,-4]  [0.445,0.056,0.139]  18c
+v_C_C1_C1.54C2.52C2.95p   [+1,0,-1,-2,-3,-4]  [0.444,0.056,0.139]  18c
 v_C_C1_C1.54C2.52C2.95q   [+1,0,-1,-2,-3,-4]  [0.389,0.111,0.250]  18c
-v_C_C1_C1.54C2.52C2.95r   [+1,0,-1,-2,-3,-4]  [0.445,0.056,0.222]  18c
+v_C_C1_C1.54C2.52C2.95r   [+1,0,-1,-2,-3,-4]  [0.444,0.056,0.222]  18c
 v_C_C1_C1.54C2.52C2.95s   [+1,0,-1,-2,-3,-4]  [0.056,0.445,0.250]  18c
 v_C_C1_C1.54C2.52N2.52    [+1,0,-1,-2,-3,-4]  [0.167,0.167,0.361]  18c
 v_C_C3v_C1.54C2.52C2.95a  [+1,0,-1,-2,-3,-4]  [0.000,0.000,0.028]  3a
@@ -740,7 +784,7 @@ v_C_C3v_C1.54C2.52C2.95c  [+1,0,-1,-2,-3,-4]  [0.000,0.000,0.694]  3a
 v_C_C3v_C1.54C2.52C2.95d  [+1,0,-1,-2,-3,-4]  [0.000,0.000,0.778]  3a
 v_C_C3v_C1.54N1.54        [+1,0,-1,-2,-3,-4]  [0.000,0.000,0.444]  3a
 v_C_Cs_C1.54C2.52C2.95a   [+1,0,-1,-2,-3,-4]  [0.111,0.222,0.222]  9b
-v_C_Cs_C1.54C2.52C2.95aa  [+1,0,-1,-2,-3,-4]  [0.556,0.278,0.250]  9b
+v_C_Cs_C1.54C2.52C2.95aa  [+1,0,-1,-2,-3,-4]  [0.555,0.278,0.250]  9b
 v_C_Cs_C1.54C2.52C2.95b   [+1,0,-1,-2,-3,-4]  [0.445,0.222,0.222]  9b
 v_C_Cs_C1.54C2.52C2.95c   [+1,0,-1,-2,-3,-4]  [0.611,0.222,0.222]  9b
 v_C_Cs_C1.54C2.52C2.95d   [+1,0,-1,-2,-3,-4]  [0.500,0.500,0.028]  9b
@@ -750,25 +794,25 @@ v_C_Cs_C1.54C2.52C2.95g   [+1,0,-1,-2,-3,-4]  [0.500,0.500,0.445]  9b
 v_C_Cs_C1.54C2.52C2.95h   [+1,0,-1,-2,-3,-4]  [0.500,0.500,0.694]  9b
 v_C_Cs_C1.54C2.52C2.95i   [+1,0,-1,-2,-3,-4]  [0.500,0.500,0.778]  9b
 v_C_Cs_C1.54C2.52C2.95j   [+1,0,-1,-2,-3,-4]  [0.056,0.111,0.000]  9b
-v_C_Cs_C1.54C2.52C2.95k   [+1,0,-1,-2,-3,-4]  [0.111,0.055,0.139]  9b
+v_C_Cs_C1.54C2.52C2.95k   [+1,0,-1,-2,-3,-4]  [0.111,0.056,0.139]  9b
 v_C_Cs_C1.54C2.52C2.95l   [+1,0,-1,-2,-3,-4]  [0.222,0.111,0.000]  9b
-v_C_Cs_C1.54C2.52C2.95m   [+1,0,-1,-2,-3,-4]  [0.111,0.055,0.222]  9b
+v_C_Cs_C1.54C2.52C2.95m   [+1,0,-1,-2,-3,-4]  [0.111,0.056,0.222]  9b
 v_C_Cs_C1.54C2.52C2.95n   [+1,0,-1,-2,-3,-4]  [0.111,0.222,0.139]  9b
 v_C_Cs_C1.54C2.52C2.95o   [+1,0,-1,-2,-3,-4]  [0.222,0.111,0.250]  9b
 v_C_Cs_C1.54C2.52C2.95p   [+1,0,-1,-2,-3,-4]  [0.222,0.111,0.333]  9b
 v_C_Cs_C1.54C2.52C2.95q   [+1,0,-1,-2,-3,-4]  [0.445,0.222,0.139]  9b
 v_C_Cs_C1.54C2.52C2.95r   [+1,0,-1,-2,-3,-4]  [0.111,0.222,0.472]  9b
 v_C_Cs_C1.54C2.52C2.95s   [+1,0,-1,-2,-3,-4]  [0.222,0.445,0.250]  9b
-v_C_Cs_C1.54C2.52C2.95t   [+1,0,-1,-2,-3,-4]  [0.555,0.111,0.000]  9b
-v_C_Cs_C1.54C2.52C2.95u   [+1,0,-1,-2,-3,-4]  [0.111,0.055,0.556]  9b
-v_C_Cs_C1.54C2.52C2.95v   [+1,0,-1,-2,-3,-4]  [0.055,0.111,0.583]  9b
-v_C_Cs_C1.54C2.52C2.95w   [+1,0,-1,-2,-3,-4]  [0.111,0.555,0.222]  9b
+v_C_Cs_C1.54C2.52C2.95t   [+1,0,-1,-2,-3,-4]  [0.556,0.111,0.000]  9b
+v_C_Cs_C1.54C2.52C2.95u   [+1,0,-1,-2,-3,-4]  [0.111,0.056,0.556]  9b
+v_C_Cs_C1.54C2.52C2.95v   [+1,0,-1,-2,-3,-4]  [0.056,0.111,0.583]  9b
+v_C_Cs_C1.54C2.52C2.95w   [+1,0,-1,-2,-3,-4]  [0.111,0.222,0.556]  9b
 v_C_Cs_C1.54C2.52C2.95x   [+1,0,-1,-2,-3,-4]  [0.555,0.111,0.250]  9b
-v_C_Cs_C1.54C2.52C2.95y   [+1,0,-1,-2,-3,-4]  [0.556,0.278,0.000]  9b
+v_C_Cs_C1.54C2.52C2.95y   [+1,0,-1,-2,-3,-4]  [0.555,0.278,0.000]  9b
 v_C_Cs_C1.54C2.52C2.95z   [+1,0,-1,-2,-3,-4]  [0.611,0.222,0.139]  9b
-v_C_Cs_C1.54C2.52N2.52a   [+1,0,-1,-2,-3,-4]  [0.055,0.111,0.250]  9b
+v_C_Cs_C1.54C2.52N2.52a   [+1,0,-1,-2,-3,-4]  [0.056,0.111,0.250]  9b
 v_C_Cs_C1.54C2.52N2.52b   [+1,0,-1,-2,-3,-4]  [0.111,0.055,0.472]  9b
-v_C_Cs_C1.54N1.54         [+1,0,-1,-2,-3,-4]  [0.055,0.111,0.333]  9b
+v_C_Cs_C1.54N1.54         [+1,0,-1,-2,-3,-4]  [0.056,0.111,0.333]  9b
 v_N                       [+3,+2,+1,0,-1]     [0.000,0.000,0.361]  3a
 
 Substitutions             Guessed Charges              Conv. Cell Coords    Wyckoff
@@ -782,16 +826,16 @@ N_C_C1_C1.54C2.52C2.95e   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.333,0.333,0.111]  18c
 N_C_C1_C1.54C2.52C2.95f   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.167,0.167,0.444]  18c
 N_C_C1_C1.54C2.52C2.95g   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.167,0.167,0.694]  18c
 N_C_C1_C1.54C2.52C2.95h   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.167,0.167,0.778]  18c
-N_C_C1_C1.54C2.52C2.95i   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.056,0.278,0.000]  18c
+N_C_C1_C1.54C2.52C2.95i   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.055,0.278,0.000]  18c
 N_C_C1_C1.54C2.52C2.95j   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.278,0.056,0.139]  18c
-N_C_C1_C1.54C2.52C2.95k   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.056,0.278,0.250]  18c
+N_C_C1_C1.54C2.52C2.95k   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.055,0.278,0.250]  18c
 N_C_C1_C1.54C2.52C2.95l   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.389,0.111,0.000]  18c
 N_C_C1_C1.54C2.52C2.95m   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.389,0.139]  18c
 N_C_C1_C1.54C2.52C2.95n   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.056,0.278,0.333]  18c
 N_C_C1_C1.54C2.52C2.95o   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.389,0.222]  18c
-N_C_C1_C1.54C2.52C2.95p   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.445,0.056,0.139]  18c
+N_C_C1_C1.54C2.52C2.95p   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.444,0.056,0.139]  18c
 N_C_C1_C1.54C2.52C2.95q   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.389,0.111,0.250]  18c
-N_C_C1_C1.54C2.52C2.95r   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.445,0.056,0.222]  18c
+N_C_C1_C1.54C2.52C2.95r   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.444,0.056,0.222]  18c
 N_C_C1_C1.54C2.52C2.95s   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.056,0.445,0.250]  18c
 N_C_C1_C1.54C2.52N2.52    [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.167,0.167,0.361]  18c
 N_C_C3v_C1.54C2.52C2.95a  [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.000,0.000,0.028]  3a
@@ -800,7 +844,7 @@ N_C_C3v_C1.54C2.52C2.95c  [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.000,0.000,0.694]  3a
 N_C_C3v_C1.54C2.52C2.95d  [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.000,0.000,0.778]  3a
 N_C_C3v_C1.54N1.54        [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.000,0.000,0.444]  3a
 N_C_Cs_C1.54C2.52C2.95a   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.222,0.222]  9b
-N_C_Cs_C1.54C2.52C2.95aa  [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.556,0.278,0.250]  9b
+N_C_Cs_C1.54C2.52C2.95aa  [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.555,0.278,0.250]  9b
 N_C_Cs_C1.54C2.52C2.95b   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.445,0.222,0.222]  9b
 N_C_Cs_C1.54C2.52C2.95c   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.611,0.222,0.222]  9b
 N_C_Cs_C1.54C2.52C2.95d   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.500,0.500,0.028]  9b
@@ -810,25 +854,25 @@ N_C_Cs_C1.54C2.52C2.95g   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.500,0.500,0.445]  9b
 N_C_Cs_C1.54C2.52C2.95h   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.500,0.500,0.694]  9b
 N_C_Cs_C1.54C2.52C2.95i   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.500,0.500,0.778]  9b
 N_C_Cs_C1.54C2.52C2.95j   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.056,0.111,0.000]  9b
-N_C_Cs_C1.54C2.52C2.95k   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.055,0.139]  9b
+N_C_Cs_C1.54C2.52C2.95k   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.056,0.139]  9b
 N_C_Cs_C1.54C2.52C2.95l   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.222,0.111,0.000]  9b
-N_C_Cs_C1.54C2.52C2.95m   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.055,0.222]  9b
+N_C_Cs_C1.54C2.52C2.95m   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.056,0.222]  9b
 N_C_Cs_C1.54C2.52C2.95n   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.222,0.139]  9b
 N_C_Cs_C1.54C2.52C2.95o   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.222,0.111,0.250]  9b
 N_C_Cs_C1.54C2.52C2.95p   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.222,0.111,0.333]  9b
 N_C_Cs_C1.54C2.52C2.95q   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.445,0.222,0.139]  9b
 N_C_Cs_C1.54C2.52C2.95r   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.222,0.472]  9b
 N_C_Cs_C1.54C2.52C2.95s   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.222,0.445,0.250]  9b
-N_C_Cs_C1.54C2.52C2.95t   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.555,0.111,0.000]  9b
-N_C_Cs_C1.54C2.52C2.95u   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.055,0.556]  9b
-N_C_Cs_C1.54C2.52C2.95v   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.055,0.111,0.583]  9b
-N_C_Cs_C1.54C2.52C2.95w   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.555,0.222]  9b
+N_C_Cs_C1.54C2.52C2.95t   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.556,0.111,0.000]  9b
+N_C_Cs_C1.54C2.52C2.95u   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.056,0.556]  9b
+N_C_Cs_C1.54C2.52C2.95v   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.056,0.111,0.583]  9b
+N_C_Cs_C1.54C2.52C2.95w   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.222,0.556]  9b
 N_C_Cs_C1.54C2.52C2.95x   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.555,0.111,0.250]  9b
-N_C_Cs_C1.54C2.52C2.95y   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.556,0.278,0.000]  9b
+N_C_Cs_C1.54C2.52C2.95y   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.555,0.278,0.000]  9b
 N_C_Cs_C1.54C2.52C2.95z   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.611,0.222,0.139]  9b
-N_C_Cs_C1.54C2.52N2.52a   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.055,0.111,0.250]  9b
+N_C_Cs_C1.54C2.52N2.52a   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.056,0.111,0.250]  9b
 N_C_Cs_C1.54C2.52N2.52b   [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.111,0.055,0.472]  9b
-N_C_Cs_C1.54N1.54         [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.055,0.111,0.333]  9b
+N_C_Cs_C1.54N1.54         [+1,0,-1,-2,-3,-4,-5,-6,-7]  [0.056,0.111,0.333]  9b
 \n"""
             "The number in the Wyckoff label is the site multiplicity/degeneracy of that defect in the "
             "conventional ('conv.') unit cell, which comprises 3 formula unit(s) of C215N.\n"
@@ -931,34 +975,34 @@ Se_i_C2_Ag2.48               [0,-1,-2]          [0.091,0.500,0.500]  2b
 -----------  -----------------  -------------------  ---------
 v_Si         [+1,0,-1,-2,-3]    [0.000,0.000,0.445]  6c
 v_Sb         [+1,0,-1,-2,-3]    [0.000,0.000,0.166]  6c
-v_Te         [+2,+1,0,-1]       [0.332,0.001,0.260]  18f
+v_Te         [+2,+1,0,-1]       [0.335,0.003,0.073]  18f
 
 Substitutions    Guessed Charges              Conv. Cell Coords    Wyckoff
 ---------------  ---------------------------  -------------------  ---------
 Si_Sb            [+1,0,-1]                    [0.000,0.000,0.166]  6c
-Si_Te            [+6,+5,+4,+3,+2,+1,0,-1,-2]  [0.332,0.001,0.260]  18f
+Si_Te            [+6,+5,+4,+3,+2,+1,0,-1,-2]  [0.335,0.003,0.073]  18f
 Sb_Si            [+2,+1,0,-1,-2,-3,-4,-5,-6]  [0.000,0.000,0.445]  6c
-Sb_Te            [+7,+6,+5,+4,+3,+2,+1,0,-1]  [0.332,0.001,0.260]  18f
+Sb_Te            [+7,+6,+5,+4,+3,+2,+1,0,-1]  [0.335,0.003,0.073]  18f
 Te_Si            [+3,+2,+1,0,-1,-2,-3,-4,-5]  [0.000,0.000,0.445]  6c
 Te_Sb            [+3,+2,+1,0,-1,-2,-3,-4,-5]  [0.000,0.000,0.166]  6c
 
 Interstitials    Guessed Charges              Conv. Cell Coords    Wyckoff
 ---------------  ---------------------------  -------------------  ---------
-Si_i_C1_Si2.21   [+4,+3,+2,+1,0]              [0.201,0.359,0.167]  18f
-Si_i_C1_Si2.48   [+4,+3,+2,+1,0]              [0.348,0.347,0.543]  18f
-Si_i_C1_Te2.44   [+4,+3,+2,+1,0]              [0.003,0.335,0.044]  18f
+Si_i_C1_Si2.21   [+4,+3,+2,+1,0]              [0.158,0.359,0.167]  18f
+Si_i_C1_Si2.48   [+4,+3,+2,+1,0]              [0.347,0.348,0.457]  18f
+Si_i_C1_Te2.44   [+4,+3,+2,+1,0]              [0.001,0.336,0.289]  18f
 Si_i_C3_Sb2.41   [+4,+3,+2,+1,0]              [0.000,0.000,0.050]  6c
 Si_i_C3_Si2.64   [+4,+3,+2,+1,0]              [0.000,0.000,0.318]  6c
 Si_i_C3i         [+4,+3,+2,+1,0]              [0.000,0.000,0.000]  3a
-Sb_i_C1_Si2.21   [+5,+4,+3,+2,+1,0,-1,-2,-3]  [0.201,0.359,0.167]  18f
-Sb_i_C1_Si2.48   [+5,+4,+3,+2,+1,0,-1,-2,-3]  [0.348,0.347,0.543]  18f
-Sb_i_C1_Te2.44   [+5,+4,+3,+2,+1,0,-1,-2,-3]  [0.003,0.335,0.044]  18f
+Sb_i_C1_Si2.21   [+5,+4,+3,+2,+1,0,-1,-2,-3]  [0.158,0.359,0.167]  18f
+Sb_i_C1_Si2.48   [+5,+4,+3,+2,+1,0,-1,-2,-3]  [0.347,0.348,0.457]  18f
+Sb_i_C1_Te2.44   [+5,+4,+3,+2,+1,0,-1,-2,-3]  [0.001,0.336,0.289]  18f
 Sb_i_C3_Sb2.41   [+5,+4,+3,+2,+1,0,-1,-2,-3]  [0.000,0.000,0.050]  6c
 Sb_i_C3_Si2.64   [+5,+4,+3,+2,+1,0,-1,-2,-3]  [0.000,0.000,0.318]  6c
 Sb_i_C3i         [+5,+4,+3,+2,+1,0,-1,-2,-3]  [0.000,0.000,0.000]  3a
-Te_i_C1_Si2.21   [+4,+3,+2,+1,0,-1,-2]        [0.201,0.359,0.167]  18f
-Te_i_C1_Si2.48   [+4,+3,+2,+1,0,-1,-2]        [0.348,0.347,0.543]  18f
-Te_i_C1_Te2.44   [+4,+3,+2,+1,0,-1,-2]        [0.003,0.335,0.044]  18f
+Te_i_C1_Si2.21   [+4,+3,+2,+1,0,-1,-2]        [0.158,0.359,0.167]  18f
+Te_i_C1_Si2.48   [+4,+3,+2,+1,0,-1,-2]        [0.347,0.348,0.457]  18f
+Te_i_C1_Te2.44   [+4,+3,+2,+1,0,-1,-2]        [0.001,0.336,0.289]  18f
 Te_i_C3_Sb2.41   [+4,+3,+2,+1,0,-1,-2]        [0.000,0.000,0.050]  6c
 Te_i_C3_Si2.64   [+4,+3,+2,+1,0,-1,-2]        [0.000,0.000,0.318]  6c
 Te_i_C3i         [+4,+3,+2,+1,0,-1,-2]        [0.000,0.000,0.000]  3a
@@ -1029,9 +1073,10 @@ Te_i_C3i         [+4,+3,+2,+1,0,-1,-2]        [0.000,0.000,0.000]  3a
 
     def _general_defect_gen_check(self, defect_gen, charge_states_removed=False):
         print("Checking general DefectsGenerator attributes")
-        assert self.structure_matcher.fit(
+        assert StructureMatcher_scan_stol(
             defect_gen.primitive_structure * defect_gen.supercell_matrix,
             defect_gen.bulk_supercell,
+            "fit",
         )
         # if generate_supercell is False, check input structure exactly matches generated bulk supercell:
         if not defect_gen.generate_supercell:  # summed RMS checks same atomic coordinate definitions too
@@ -1041,7 +1086,7 @@ Te_i_C3i         [+4,+3,+2,+1,0,-1,-2]        [0.000,0.000,0.000]  3a
                 defect_gen.bulk_supercell.lattice.matrix,  # better than Struct == Struct as allows
                 atol=1e-3,  # noise in input structure
             )  # Defect supercell also tested later with random_defect_entry
-            assert summed_rms_dist(defect_gen.structure, defect_gen.bulk_supercell) < 0.15
+            assert summed_dist(defect_gen.structure, defect_gen.bulk_supercell) < 0.15
 
         assert len(defect_gen) == len(defect_gen.defect_entries)  # __len__()
         assert dict(defect_gen.items()) == defect_gen.defect_entries  # __iter__()
@@ -1051,9 +1096,11 @@ Te_i_C3i         [+4,+3,+2,+1,0,-1,-2]        [0.000,0.000,0.000]  3a
         )
 
         print("Checking structure (re)ordering")  # test no unwanted structure reordering
-        if not np.isclose(abs(np.linalg.det(defect_gen.supercell_matrix)), 1):  # if input structure is
-            # unordered/defective and used as supercell, then primitive_structure and bulk_supercell
-            # attributes can be unordered, fine as not directly used for POSCAR file generation
+        if defect_gen.generate_supercell and not np.isclose(
+            abs(np.linalg.det(defect_gen.supercell_matrix)), 1
+        ):  # if the input structure is unordered/defective and used directly as the supercell (i.e.
+            # ``generate_supercell=False``, or a unity supercell matrix), then primitive_structure and
+            # bulk_supercell attributes can be unordered, fine as not directly used for POSCAR generation
             for structure in [
                 # defect_gen.structure,  # input structure can be unordered, fine as not directly used for
                 # POSCAR file generation
@@ -1110,8 +1157,21 @@ Te_i_C3i         [+4,+3,+2,+1,0,-1,-2]        [0.000,0.000,0.000]  3a
                             set(Poscar(structure).site_symbols)
                         )  # no duplicates
 
+        prim_struct = defect_gen.primitive_structure.copy().remove_oxidation_states()
+        sga = SpacegroupAnalyzer(prim_struct)
+        conventional_structure, _conv_sga = get_spglib_conv_structure(sga)
+        reoriented_conv_structure = swap_axes(
+            conventional_structure, defect_gen._BilbaoCS_conv_cell_vector_mapping
+        )
+
         for defect_name, defect_entry in defect_gen.defect_entries.items():
-            _check_defect_entry(defect_entry, defect_name, defect_gen, charge_states_removed)
+            _check_defect_entry(
+                defect_entry,
+                defect_name,
+                defect_gen,
+                reoriented_conv_structure,
+                charge_states_removed,
+            )
 
         random_name, random_defect_entry = random.choice(list(defect_gen.defect_entries.items()))
         self._random_equiv_supercell_sites_check(random_defect_entry)
@@ -1122,7 +1182,61 @@ Te_i_C3i         [+4,+3,+2,+1,0,-1,-2]        [0.000,0.000,0.000]  3a
                 defect_gen.structure.lattice.matrix,
                 atol=1e-3,
             )
+
+        self._check_interstitial_equiv_site_distances(defect_gen)
         print("Finished general DefectsGenerator check")
+
+    def _check_interstitial_equiv_site_distances(self, defect_gen, tol=0.55, max_other_entries=15):
+        """
+        Check that minimum distances between equivalent sites of all generated
+        (neutral -- to avoid redundant computation) interstitial entries of the
+        same species are above ``tol`` (0.55 Å by default, matching the default
+        ``tol`` used in ``doped_cluster_frac_coords``).
+
+        Different interstitial species share the same candidate sites (by
+        default), so the check is performed once for a given species (the first
+        appearing in the primitive structure composition).
+
+        For large, low-symmetry defect supercells (used as the ``primitive``
+        structure for symmetry analysis), each
+        ``get_min_dist_between_equiv_sites`` call is expensive, so at most
+        ``max_other_entries`` entries are randomly sub-sampled (giving at most
+        ``max_other_entries * (max_other_entries - 1) / 2`` pair equivalent
+        distance calculations).
+        """
+        neutral_interstitial_entries = []
+        species_to_test = next(iter(defect_gen.primitive_structure.composition.elements)).symbol
+        for entry in defect_gen.defect_entries.values():
+            if (
+                isinstance(entry.defect, Interstitial)
+                and entry.charge_state == 0
+                and entry.defect.site.specie.symbol
+            ) == species_to_test:
+                neutral_interstitial_entries.append(entry)
+
+        if len(neutral_interstitial_entries) > 1:
+            if len(neutral_interstitial_entries) > max_other_entries:
+                print(
+                    f"Sub-sampling {max_other_entries} of {len(neutral_interstitial_entries)} neutral "
+                    f"{species_to_test} interstitial entries for min equiv distance check (for efficiency)"
+                )
+                neutral_interstitial_entries = random.sample(
+                    neutral_interstitial_entries, max_other_entries
+                )
+            print(
+                f"Checking min equiv distances between {len(neutral_interstitial_entries)} generated "
+                f"neutral {species_to_test} interstitial sites (should all be > {tol} Å)"
+            )
+            for i, entry in enumerate(neutral_interstitial_entries):
+                for other_entry in neutral_interstitial_entries[i + 1 :]:
+                    min_dist = get_min_dist_between_equiv_sites(entry, other_entry)
+                    print(
+                        f"Min equiv distance between {entry.name} and {other_entry.name}: {min_dist:.3f} Å"
+                    )
+                    assert min_dist > tol, (
+                        f"Min equiv distance between {entry.name} and {other_entry.name} is "
+                        f"{min_dist:.3f} Å, which is not above tol ({tol} Å)."
+                    )
 
     def _random_equiv_supercell_sites_check(self, defect_entry):
         print(f"Randomly testing the equivalent supercell sites for {defect_entry.name}...")
@@ -1208,8 +1322,8 @@ Te_i_C3i         [+4,+3,+2,+1,0,-1,-2]        [0.000,0.000,0.000]  3a
             assert len(w) == 1
             assert issubclass(w[-1].category, UserWarning)
             assert (
-                f"Input structure is <10 Å in at least one direction (minimum image distance ="
-                f" {min_image_distance:.2f} Å, which is usually too small for accurate defect "
+                f"Input structure is <10 Å in at least one direction (minimum image distance ="
+                f" {min_image_distance:.2f} Å, which is usually too small for accurate defect "
                 f"calculations, but generate_supercell = False, so using input structure as "
                 f"defect & bulk supercells. Caution advised!" in str(w[-1].message)
             )
@@ -1502,39 +1616,7 @@ Te_i_C3i         [+4,+3,+2,+1,0,-1,-2]        [0.000,0.000,0.000]  3a
                 },
                 "probability_threshold": 0.0075,
             },
-            {
-                "input_parameters": {
-                    "charge_state": 8,
-                    "max_host_oxi_magnitude": 2,
-                    "oxi_probability": 0.024,
-                    "oxi_state": 6,
-                },
-                "probability": 0.00028617856063833296,
-                "probability_factors": {
-                    "charge_state_magnitude": 0.25,
-                    "charge_state_vs_max_host_charge": 0.19078570709222198,
-                    "oxi_probability": 0.024,
-                    "oxi_state_vs_max_host_charge": 0.25,
-                },
-                "probability_threshold": 0.0075,
-            },
-            {
-                "input_parameters": {
-                    "charge_state": 5,
-                    "max_host_oxi_magnitude": 2,
-                    "oxi_probability": 0.003,
-                    "oxi_state": 3,
-                },
-                "probability": 0.0001957433820584432,
-                "probability_factors": {
-                    "charge_state_magnitude": 0.34199518933533946,
-                    "charge_state_vs_max_host_charge": 0.3028534321386899,
-                    "oxi_probability": 0.003,
-                    "oxi_state_vs_max_host_charge": 0.6299605249474366,
-                },
-                "probability_threshold": 0.0075,
-            },
-        ]
+        ]  # entries with probability ≤ 10% of threshold (charges +8, +5 here) are pruned from the log
 
         # test extrinsic with a dict, with a list as value:
         extrinsic_input = {"Te": ["Se", "S"]}
@@ -1691,19 +1773,19 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
             ytos_defect_gen.prim_interstitial_coords_mult_and_equiv_coords,
             [
                 (
-                    np.array([0.1838, 0.6838, 0.3675]),
+                    np.array([0.3162, 0.8162, 0.3675]),
                     4,
                     [
-                        np.array([0.1838, 0.6838, 0.3675]),
-                        np.array([0.6838, 0.1838, 0.3675]),
-                        np.array([0.3162, 0.8162, 0.6325]),
-                        np.array([0.8162, 0.3162, 0.6325]),
+                        np.array([0.3162, 0.8162, 0.3675]),
+                        np.array([0.8162, 0.3162, 0.3675]),
+                        np.array([0.1838, 0.6838, 0.6325]),
+                        np.array([0.6838, 0.1838, 0.6325]),
                     ],
                 ),
                 (
-                    np.array([0.5822, 0.5822, 0.1643]),
+                    np.array([0.4178, 0.4178, 0.1643]),
                     2,
-                    [np.array([0.5822, 0.5822, 0.1643]), np.array([0.4178, 0.4178, 0.8357])],
+                    [np.array([0.4178, 0.4178, 0.1643]), np.array([0.5822, 0.5822, 0.8357])],
                 ),
                 (
                     np.array([0.25, 0.75, 0.5]),
@@ -1769,9 +1851,9 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
             assert len(non_ignored_warnings) == 1
             assert (
                 "Note that some manually-specified interstitial sites were skipped due to being too "
-                "close to host lattice sites (minimum distance = `min_dist` = 0.90 Å). If for some "
+                "close to host lattice sites (minimum distance = `min_dist` = 0.90 Å). If for some "
                 "reason you still want to include these sites, you can adjust `min_dist` (default = 0.9 "
-                "Å), or just use the default Voronoi tessellation algorithm for generating interstitials ("
+                "Å), or just use the default Voronoi tessellation algorithm for generating interstitials ("
                 "by not setting the `interstitial_coords` argument)."
                 in str(non_ignored_warnings[-1].message)
             )
@@ -1834,7 +1916,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
 
         assert np.allclose(
             CdTe_defect_gen["Cd_i_C3v_0"].defect_supercell_site.coords,
-            [5.7230775, 2.4527475, 13.8989025],
+            [10.62855949, 5.72307049, 5.72307051],
             atol=1e-2,
         )
 
@@ -1908,7 +1990,11 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         # test attributes:
         assert self.CdTe_defect_gen_info in CdTe_defect_gen._defect_generator_info()
         assert CdTe_defect_gen._BilbaoCS_conv_cell_vector_mapping == [0, 1, 2]
-        assert self.structure_matcher.fit(CdTe_defect_gen.primitive_structure, self.prim_cdte)
+        assert StructureMatcher_scan_stol(
+            CdTe_defect_gen.primitive_structure,
+            self.prim_cdte,
+            "fit",
+        )
         assert np.allclose(
             CdTe_defect_gen.primitive_structure.lattice.matrix, self.prim_cdte.lattice.matrix
         )  # same lattice
@@ -1928,7 +2014,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
 
         else:
             assert np.isclose(CdTe_defect_gen.min_image_distance, 13.88, atol=0.01)
-        assert self.structure_matcher.fit(CdTe_defect_gen.conventional_structure, self.prim_cdte)
+        assert StructureMatcher_scan_stol(CdTe_defect_gen.conventional_structure, self.prim_cdte, "fit")
         assert np.allclose(
             CdTe_defect_gen.conventional_structure.lattice.matrix,
             self.conv_cdte.lattice.matrix,
@@ -1973,33 +2059,101 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
 
         # explicitly test defect entry charge state log:
         assert CdTe_defect_gen.defect_entries["v_Cd_-1"].charge_state_guessing_log == [
-            {
-                "input_parameters": {"charge_state": -2},
-                "probability_factors": {"oxi_probability": 1},
-                "probability": 1,
+            {  # sorted by probability; vacant-site effective 'oxidation states' probability scheme
+                "input_parameters": {
+                    "charge_state": -1,
+                    "max_host_oxi_magnitude": 2,
+                    "oxi_probability": 1.0,
+                    "oxi_state": 1,
+                },
+                "probability": 1.0,
+                "probability_factors": {
+                    "charge_state_magnitude": 1.0,
+                    "charge_state_vs_max_host_charge": 1.0,
+                    "oxi_probability": 1.0,
+                    "oxi_state_vs_max_host_charge": 1.0,
+                },
                 "probability_threshold": 0.0075,
-                "padding": 1,
             },
             {
-                "input_parameters": {"charge_state": -1},
-                "probability_factors": {"oxi_probability": 1},
+                "input_parameters": {
+                    "charge_state": 0,
+                    "max_host_oxi_magnitude": 2,
+                    "oxi_probability": 1.0,
+                    "oxi_state": 2,
+                },
                 "probability": 1,
+                "probability_factors": {
+                    "charge_state_magnitude": 1,
+                    "charge_state_vs_max_host_charge": 1.0,
+                    "oxi_probability": 1.0,
+                    "oxi_state_vs_max_host_charge": 1.0,
+                },
                 "probability_threshold": 0.0075,
-                "padding": 1,
             },
             {
-                "input_parameters": {"charge_state": 0},
-                "probability_factors": {"oxi_probability": 1},
-                "probability": 1,
+                "input_parameters": {
+                    "charge_state": -2,
+                    "max_host_oxi_magnitude": 2,
+                    "oxi_probability": 1.0,
+                    "oxi_state": 0,
+                },
+                "probability": 0.6299605249474366,
+                "probability_factors": {
+                    "charge_state_magnitude": 0.6299605249474366,
+                    "charge_state_vs_max_host_charge": 1.0,
+                    "oxi_probability": 1.0,
+                    "oxi_state_vs_max_host_charge": 1.0,
+                },
                 "probability_threshold": 0.0075,
-                "padding": 1,
             },
             {
-                "input_parameters": {"charge_state": 1},
-                "probability_factors": {"oxi_probability": 1},
-                "probability": 1,
+                "input_parameters": {
+                    "charge_state": 1,
+                    "max_host_oxi_magnitude": 2,
+                    "oxi_probability": 0.25,
+                    "oxi_state": 3,
+                },
+                "probability": 0.15749013123685915,
+                "probability_factors": {
+                    "charge_state_magnitude": 1.0,
+                    "charge_state_vs_max_host_charge": 1.0,
+                    "oxi_probability": 0.25,
+                    "oxi_state_vs_max_host_charge": 0.6299605249474366,
+                },
                 "probability_threshold": 0.0075,
-                "padding": 1,
+            },
+            {  # near-miss entries (probability > 10% of threshold) retained in the log:
+                "input_parameters": {
+                    "charge_state": -3,
+                    "max_host_oxi_magnitude": 2,
+                    "oxi_probability": 0.00390625,
+                    "oxi_state": -1,
+                },
+                "probability": 0.0011830212192917575,
+                "probability_factors": {
+                    "charge_state_magnitude": 0.4807498567691361,
+                    "charge_state_vs_max_host_charge": 0.6299605249474366,
+                    "oxi_probability": 0.00390625,
+                    "oxi_state_vs_max_host_charge": 1.0,
+                },
+                "probability_threshold": 0.0075,
+            },
+            {
+                "input_parameters": {
+                    "charge_state": 2,
+                    "max_host_oxi_magnitude": 2,
+                    "oxi_probability": 0.00390625,
+                    "oxi_state": 4,
+                },
+                "probability": 0.0009765625,
+                "probability_factors": {
+                    "charge_state_magnitude": 0.6299605249474366,
+                    "charge_state_vs_max_host_charge": 1.0,
+                    "oxi_probability": 0.00390625,
+                    "oxi_state_vs_max_host_charge": 0.3968502629920499,
+                },
+                "probability_threshold": 0.0075,
             },
         ]
         assert CdTe_defect_gen.defect_entries["Cd_Te_0"].charge_state_guessing_log == [
@@ -2196,28 +2350,6 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
 
         CdTe_defect_gen.to_json(f"{data_dir}/CdTe_defect_gen.json")  # for testing in test_vasp.py
 
-        # test get_defect_name_from_entry relaxed/unrelaxed warnings:
-        with warnings.catch_warnings(record=True) as w:
-            warnings.resetwarnings()
-            # suggested check function in `get_defect_name_from_entry`:
-            for defect_name, defect_entry in CdTe_defect_gen.items():
-                print(defect_name)
-                print(
-                    get_defect_name_from_entry(defect_entry, relaxed=False),
-                    get_defect_name_from_entry(defect_entry),
-                )
-                assert get_defect_name_from_entry(
-                    defect_entry, relaxed=False
-                ) == get_defect_name_from_entry(defect_entry)
-
-        non_ignored_warnings = [  # warning about calculation_metadata with relaxed=True,
-            # but no other warnings
-            warning
-            for warning in w
-            if ("`calculation_metadata` attribute is not set") not in str(warning.message)
-        ]
-        assert not non_ignored_warnings  # no warnings for CdTe, scalar matrix
-
     def test_defects_generator_CdTe_supercell_input(self):
         CdTe_defect_gen, output = self._generate_and_test_no_warnings(self.CdTe_bulk_supercell)
 
@@ -2243,7 +2375,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
             print(info_line)
             assert info_line in repr(CdTe_defect_gen)
 
-        CdTe_defect_gen.add_charge_states("Cd_i", -6)
+        CdTe_defect_gen.add_charge_states("Cd_i", np.int64(-6))  # numpy scalar, to test input flexibility
         self._general_defect_gen_check(CdTe_defect_gen)
         for info_line in [line.replace("[+2,+1,0]      ", "[+2,+1,0,-6]   ") for line in info_lines]:
             print(info_line)
@@ -2280,7 +2412,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         assert info_line in repr(CdTe_defect_gen)
 
     def test_CdTe_no_generate_supercell_supercell_input(self):
-        CdTe_defect_gen, output = self._generate_and_test_no_warnings(
+        CdTe_defect_gen, _output = self._generate_and_test_no_warnings(
             self.CdTe_bulk_supercell, generate_supercell=False
         )
 
@@ -2298,16 +2430,16 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
                 total=100, bar_format="{desc}{percentage:.1f}%|{bar}| [{elapsed},  {rate_fmt}{postfix}]"
             )
             mocked_instance.set_description.assert_any_call(
-                "Best min distance: 12.24 Å, trialling size = 26 unit cells..."
+                "Best min distance: 12.24 Å, trialling size = 26 unit cells..."
             )
             mocked_instance.set_description.assert_any_call(
-                "Best min distance: 12.24 Å, trialling size = 27 unit cells..."
+                "Best min distance: 12.24 Å, trialling size = 27 unit cells..."
             )
             mocked_instance.set_description.assert_any_call(
-                "Best min distance: 13.88 Å, trialling size = 28 unit cells..."
+                "Best min distance: 13.88 Å, trialling size = 28 unit cells..."
             )
             mocked_instance.set_description.assert_any_call(
-                "Best min distance: 13.88 Å, with size = 27 unit cells"
+                "Best min distance: 13.88 Å, with size = 27 unit cells"
             )
             mocked_instance.set_description.assert_any_call("Getting primitive structure")
             mocked_instance.set_description.assert_any_call("Generating vacancies")
@@ -2331,11 +2463,13 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         assert ytos_defect_gen._BilbaoCS_conv_cell_vector_mapping == [0, 1, 2]
 
         # test attributes:
-        assert self.structure_matcher.fit(  # reduces to primitive, but StructureMatcher still matches
-            ytos_defect_gen.primitive_structure, self.ytos_bulk_supercell
+        assert StructureMatcher_scan_stol(  # reduces to primitive, but StructureMatcher still matches
+            ytos_defect_gen.primitive_structure, self.ytos_bulk_supercell, "fit"
         )
-        assert self.structure_matcher.fit(
-            ytos_defect_gen.primitive_structure, self.ytos_bulk_supercell.get_primitive_structure()
+        assert StructureMatcher_scan_stol(
+            ytos_defect_gen.primitive_structure,
+            self.ytos_bulk_supercell.get_primitive_structure(),
+            "fit",
         )  # reduces to primitive, but StructureMatcher still matches
         assert not np.allclose(
             ytos_defect_gen.primitive_structure.lattice.matrix, self.ytos_bulk_supercell.lattice.matrix
@@ -2344,8 +2478,10 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
             ytos_defect_gen.primitive_structure.volume,
             self.ytos_bulk_supercell.get_primitive_structure().volume,
         )
-        assert self.structure_matcher.fit(
-            ytos_defect_gen.bulk_supercell, self.ytos_bulk_supercell.get_primitive_structure()
+        assert StructureMatcher_scan_stol(
+            ytos_defect_gen.bulk_supercell,
+            self.ytos_bulk_supercell.get_primitive_structure(),
+            "fit",
         )  # reduces to primitive, but StructureMatcher still matches
 
         if generate_supercell:
@@ -2354,12 +2490,12 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
             )
             assert not np.allclose(
                 ytos_defect_gen.bulk_supercell.lattice.matrix, self.ytos_bulk_supercell.lattice.matrix
-            )  # different supercell because Kat YTOS one has 198 atoms but unnecessary, >10Å is 88 atoms,
+            )  # different supercell because Kat YTOS one has 198 atoms but unnecessary, >10Å is 88 atoms,
             # or 3x3x1 supercell with 99 atoms (favoured because gives diagonal expansion with only
             # slight extra expansion)
         else:
             assert np.allclose(
-                ytos_defect_gen.supercell_matrix, np.array([[3, 0, 0], [0, 3, 0], [1, 1, 2]])
+                ytos_defect_gen.supercell_matrix, np.array([[3, 0, 0], [0, 3, 0], [-1, -1, 2]])
             )
             assert np.allclose(
                 ytos_defect_gen.bulk_supercell.lattice.matrix, self.ytos_bulk_supercell.lattice.matrix
@@ -2367,7 +2503,9 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
 
         assert np.isclose(ytos_defect_gen.min_image_distance, 11.2707, atol=0.01)
 
-        assert self.structure_matcher.fit(ytos_defect_gen.conventional_structure, self.ytos_bulk_supercell)
+        assert StructureMatcher_scan_stol(
+            ytos_defect_gen.conventional_structure, self.ytos_bulk_supercell, "fit"
+        )
 
         # explicitly test defects
         assert len(ytos_defect_gen.defects) == 3  # vacancies, substitutions, interstitials
@@ -2379,7 +2517,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         assert ytos_defect_gen.defects["vacancies"][0].name == "v_Y"
         assert ytos_defect_gen.defects["vacancies"][0].oxi_state == -3
         assert ytos_defect_gen.defects["vacancies"][0].multiplicity == 2
-        v_Y_frac_coords = np.array([0.333885, 0.333885, 0.66777])
+        v_Y_frac_coords = np.array([0.333885, 0.333885, 0.332231])
         assert np.allclose(
             ytos_defect_gen.defects["vacancies"][0].site.frac_coords,
             v_Y_frac_coords,
@@ -2435,7 +2573,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         )
 
         frac_coords = np.array(
-            [0.555372, 0.555372, 0.33223] if generate_supercell else [0.3333, 0.3333, 0.3339]
+            [0.444628, 0.444628, 0.33223] if generate_supercell else [0.3333, 0.3333, 0.3339]
         )
         try:
             assert np.allclose(
@@ -2452,7 +2590,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
 
         assert np.allclose(
             ytos_defect_gen["v_Y_0"].defect.site.frac_coords,
-            np.array([0.333885, 0.333885, 0.66777]),
+            np.array([0.333885, 0.333885, 0.332231]),
             atol=1e-3,
         )
 
@@ -2483,7 +2621,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         return defect_gen
 
     def test_ytos_supercell_input(self):
-        # note that this tests the case of an input structure which is >10 Å in each direction and has
+        # note that this tests the case of an input structure which is >10 Å in each direction and has
         # more atoms (198) than the pmg supercell (99), so the pmg supercell is used
         ytos_defect_gen, output = self._generate_and_test_no_warnings(self.ytos_bulk_supercell)
 
@@ -2493,35 +2631,13 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         self.ytos_defect_gen_check(ytos_defect_gen)
         self._load_and_test_defect_gen_jsons(ytos_defect_gen)
 
-        # test get_defect_name_from_entry relaxed/unrelaxed warnings:
-        with warnings.catch_warnings(record=True) as w:
-            warnings.resetwarnings()
-            # suggested check function in `get_defect_name_from_entry`:
-            for defect_name, defect_entry in ytos_defect_gen.items():
-                print(defect_name)
-                print(
-                    get_defect_name_from_entry(defect_entry, relaxed=False),
-                    get_defect_name_from_entry(defect_entry),
-                )
-        if w:
-            _print_warning_info(w)
-        # assert len(w) == 1  # printed each time
-        assert all(
-            "`relaxed` is set to True (i.e. get _relaxed_ defect symmetry), but doped has detected "
-            "that the defect supercell is likely a non-scalar matrix" in str(warning.message)
-            for warning in w
-        )
-
         # save reduced defect gen to json
         reduced_ytos_defect_gen = self._reduce_to_one_defect_each(ytos_defect_gen)
-
         reduced_ytos_defect_gen.to_json(f"{data_dir}/ytos_defect_gen.json")  # for testing in test_vasp.py
 
+    @pytest.mark.skipif(not _run_heavy_tests(), reason="Skipping heavy test")  # Skip one YTOS test on GH
     def test_ytos_no_generate_supercell(self):
-        if not self.heavy_tests:  # skip one of the YTOS tests if on GH Actions
-            pytest.skip("Skipping heavy test on GH Actions")
-
-        # tests the case of an input structure which is >10 Å in each direction, has
+        # tests the case of an input structure which is >10 Å in each direction, has
         # more atoms (198) than the pmg supercell (99), but generate_supercell = False,
         # so the _input_ supercell is used
         ytos_defect_gen, output = self._generate_and_test_no_warnings(
@@ -2545,8 +2661,8 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         assert self.lmno_defect_gen_info in lmno_defect_gen._defect_generator_info()
         assert lmno_defect_gen._BilbaoCS_conv_cell_vector_mapping == [0, 1, 2]
         # test attributes:
-        assert self.structure_matcher.fit(  # reduces to primitive, but StructureMatcher still matches
-            lmno_defect_gen.primitive_structure, self.lmno_primitive
+        assert StructureMatcher_scan_stol(  # reduces to primitive, but StructureMatcher still matches
+            lmno_defect_gen.primitive_structure, self.lmno_primitive, "fit"
         )
         assert np.allclose(
             lmno_defect_gen.primitive_structure.lattice.matrix, self.lmno_primitive.lattice.matrix
@@ -2557,13 +2673,15 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         assert any(np.isclose(lmno_defect_gen.min_image_distance, i, atol=0.01) for i in [11.71, 8.28])
         assert np.allclose(lmno_defect_gen.supercell_matrix, supercell_matrix)
 
-        assert self.structure_matcher.fit(lmno_defect_gen.conventional_structure, self.lmno_primitive)
+        assert StructureMatcher_scan_stol(
+            lmno_defect_gen.conventional_structure, self.lmno_primitive, "fit"
+        )
 
         # explicitly test defects
         assert len(lmno_defect_gen.defects) == 3  # vacancies, substitutions, interstitials
         assert len(lmno_defect_gen.defects["vacancies"]) == 5
         assert len(lmno_defect_gen.defects["substitutions"]) == 15
-        assert len(lmno_defect_gen.defects["interstitials"]) == 20
+        assert len(lmno_defect_gen.defects["interstitials"]) == 24
 
         # explicitly test some relevant defect attributes
         assert lmno_defect_gen.defects["vacancies"][0].name == "v_Li"
@@ -2579,34 +2697,39 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         )  # prim = conv cell in LMNO
 
         # explicitly test defect entries
-        assert len(lmno_defect_gen.defect_entries) == 167
+        assert len(lmno_defect_gen.defect_entries) == 182
         assert str(lmno_defect_gen) == self.lmno_defect_gen_string  # __str__()
         # __repr__() tested in other tests, skipped here due to slight difference in rounding behaviour
         # between local and GH Actions
 
         # explicitly test defect entry attributes
-        assert lmno_defect_gen.defect_entries["Ni_i_C2_+2"].defect.defect_type == DefectType.Interstitial
-        assert lmno_defect_gen.defect_entries["Ni_i_C2_+2"].wyckoff == "12d"
         assert (
-            lmno_defect_gen.defect_entries["Ni_i_C2_+2"].defect.multiplicity == 12
+            lmno_defect_gen.defect_entries["Ni_i_C2_Li1.89_+2"].defect.defect_type
+            == DefectType.Interstitial
+        )
+        assert lmno_defect_gen.defect_entries["Ni_i_C2_Li1.89_+2"].wyckoff == "12d"
+        assert (
+            lmno_defect_gen.defect_entries["Ni_i_C2_Li1.89_+2"].defect.multiplicity == 12
         )  # prim = conv structure in LMNO
         sc_frac_coords = np.array(
             [0.3125, 0.5625, 0.61366] if generate_supercell else [0.42616, 0.625, 0.82384]
         )
         assert np.allclose(
-            lmno_defect_gen.defect_entries["Ni_i_C2_+2"].sc_defect_frac_coords,
+            lmno_defect_gen.defect_entries["Ni_i_C2_Li1.89_+2"].sc_defect_frac_coords,
             sc_frac_coords,  # closest to [0.5, 0.5, 0.5]
             rtol=1e-2,
         )
-        assert lmno_defect_gen.defect_entries["Ni_i_C2_+2"].defect_supercell_site.specie.symbol == "Ni"
+        assert (
+            lmno_defect_gen.defect_entries["Ni_i_C2_Li1.89_+2"].defect_supercell_site.specie.symbol == "Ni"
+        )
         conv_cell_frac_coords = [0.074, 0.375, 0.324]
         assert np.allclose(
-            lmno_defect_gen.defect_entries["Ni_i_C2_+2"].conv_cell_frac_coords,
+            lmno_defect_gen.defect_entries["Ni_i_C2_Li1.89_+2"].conv_cell_frac_coords,
             np.array(conv_cell_frac_coords),
             atol=1e-3,
         )
         assert np.allclose(
-            lmno_defect_gen.defect_entries["Ni_i_C2_+2"].defect.site.frac_coords,
+            lmno_defect_gen.defect_entries["Ni_i_C2_Li1.89_+2"].defect.site.frac_coords,
             np.array(conv_cell_frac_coords),
             atol=1e-3,
         )
@@ -2636,10 +2759,8 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
             atol=1e-3,
         )
 
+    @pytest.mark.skipif(not _run_heavy_tests(), reason="Skipping heavy test")  # Skip one LMNO test on GH
     def test_lmno(self):
-        if not self.heavy_tests:  # skip one of the LMNO tests if on GH Actions
-            pytest.skip("Skipping heavy test on GH Actions")
-
         # battery material with a variety of important Wyckoff sites (and the terminology mainly
         # used in this field). Tough to find suitable supercell, goes to 448-atom supercell.
         lmno_defect_gen, output = self._generate_and_test_no_warnings(self.lmno_primitive)
@@ -2654,7 +2775,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         reduced_lmno_defect_gen.to_json(f"{data_dir}/lmno_defect_gen.json")  # for testing in test_vasp.py
 
     def test_lmno_no_generate_supercell(self):
-        # test inputting a non-diagonal supercell structure with a lattice vector <10 Å with
+        # test inputting a non-diagonal supercell structure with a lattice vector <10 Å with
         # generate_supercell = False
         lmno_defect_gen, output = self._generate_and_test_no_warnings(
             self.lmno_primitive, min_image_distance=8.28, generate_supercell=False
@@ -2671,9 +2792,9 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
             assert self.zns_defect_gen_info in zns_defect_gen._defect_generator_info()
         assert zns_defect_gen._BilbaoCS_conv_cell_vector_mapping == [0, 1, 2]
         # test attributes:
-        assert self.structure_matcher.fit(zns_defect_gen.primitive_structure, self.non_diagonal_ZnS)
-        assert self.structure_matcher.fit(
-            zns_defect_gen.primitive_structure, zns_defect_gen.bulk_supercell
+        assert StructureMatcher_scan_stol(zns_defect_gen.primitive_structure, self.non_diagonal_ZnS, "fit")
+        assert StructureMatcher_scan_stol(
+            zns_defect_gen.primitive_structure, zns_defect_gen.bulk_supercell, "fit"
         )  # reduces to primitive, but StructureMatcher still matches (but below lattice doesn't match)
         assert not np.allclose(
             zns_defect_gen.primitive_structure.lattice.matrix, self.non_diagonal_ZnS.lattice.matrix
@@ -2686,7 +2807,9 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         )
         assert any(np.isclose(zns_defect_gen.min_image_distance, i, atol=0.01) for i in [11.51, 7.67])
         assert np.allclose(zns_defect_gen.supercell_matrix, supercell_matrix)
-        assert self.structure_matcher.fit(zns_defect_gen.conventional_structure, self.non_diagonal_ZnS)
+        assert StructureMatcher_scan_stol(
+            zns_defect_gen.conventional_structure, self.non_diagonal_ZnS, "fit"
+        )
 
         # explicitly test defects
         assert len(zns_defect_gen.defects) == 3  # vacancies, substitutions, interstitials
@@ -2776,7 +2899,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         self._load_and_test_defect_gen_jsons(zns_defect_gen)
 
     def test_zns_no_generate_supercell(self):
-        # test inputting a non-diagonal supercell structure with a lattice vector <10 Å with
+        # test inputting a non-diagonal supercell structure with a lattice vector <10 Å with
         # generate_supercell = False
         zns_defect_gen, output = self._generate_and_test_no_warnings(
             self.non_diagonal_ZnS, min_image_distance=7.67, generate_supercell=False
@@ -2791,10 +2914,12 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         assert self.cu_defect_gen_info in cu_defect_gen._defect_generator_info()
         assert cu_defect_gen._BilbaoCS_conv_cell_vector_mapping == [0, 1, 2]
         # test attributes:
-        assert self.structure_matcher.fit(cu_defect_gen.primitive_structure, self.prim_cu)
-        assert np.allclose(cu_defect_gen.supercell_matrix, np.eye(3) * 4)
+        assert StructureMatcher_scan_stol(cu_defect_gen.primitive_structure, self.prim_cu, "fit")
+        print(np.linalg.det(cu_defect_gen.supercell_matrix))
+        print(np.linalg.det(np.eye(3) * 4))
         assert np.isclose(cu_defect_gen.min_image_distance, 10.12, atol=0.01)
-        assert self.structure_matcher.fit(cu_defect_gen.conventional_structure, self.prim_cu)
+        assert np.allclose(cu_defect_gen.supercell_matrix, np.eye(3) * 4)
+        assert StructureMatcher_scan_stol(cu_defect_gen.conventional_structure, self.prim_cu, "fit")
 
         # explicitly test defects
         assert len(cu_defect_gen.defects) == 2  # vacancies, NO substitutions, interstitials
@@ -2893,15 +3018,15 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         assert self.agcu_defect_gen_info in agcu_defect_gen._defect_generator_info()
         assert agcu_defect_gen._BilbaoCS_conv_cell_vector_mapping == [0, 1, 2]
         # test attributes:
-        assert self.structure_matcher.fit(agcu_defect_gen.primitive_structure, self.agcu)
+        assert StructureMatcher_scan_stol(agcu_defect_gen.primitive_structure, self.agcu, "fit")
         supercell_matrix = np.array(
-            [[4, -4, 0], [4, 0, 0], [2, -2, 2]]
+            [[-2, -2, 2], [-2, 2, 2], [-2, 2, -2]]
             if generate_supercell
-            else [[0.0, 2.0, 0.0], [-2.0, 2.0, 0.0], [-1.0, 1.0, 1.0]]
+            else [[0, -2, 2], [2, -2, 0], [1, -1, 1]]
         )
         assert any(np.isclose(agcu_defect_gen.min_image_distance, i, atol=0.01) for i in [10.21, 5.11])
         assert np.allclose(agcu_defect_gen.supercell_matrix, supercell_matrix)
-        assert self.structure_matcher.fit(agcu_defect_gen.conventional_structure, self.agcu)
+        assert StructureMatcher_scan_stol(agcu_defect_gen.conventional_structure, self.agcu, "fit")
 
         # explicitly test defects
         assert len(agcu_defect_gen.defects) == 3  # vacancies, substitutions, interstitials
@@ -2939,7 +3064,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         assert agcu_defect_gen.defect_entries["Cu_i_C3v_Cu1.56Ag1.56Cu2.99b_+1"].wyckoff == "6c"
         assert agcu_defect_gen.defect_entries["Cu_i_C3v_Cu1.56Ag1.56Cu2.99b_+1"].defect.multiplicity == 2
         sc_frac_coords = np.array(
-            [0.4375, 0.4375, 0.4375] if generate_supercell else [0.625, 0.625, 0.125]
+            [0.4375, 0.3125, 0.4375] if generate_supercell else [0.625, 0.625, 0.125]
         )
         assert np.allclose(
             agcu_defect_gen.defect_entries["Cu_i_C3v_Cu1.56Ag1.56Cu2.99b_+1"].sc_defect_frac_coords,
@@ -2959,7 +3084,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         )
         assert np.allclose(
             agcu_defect_gen.defect_entries["Cu_i_C3v_Cu1.56Ag1.56Cu2.99b_+1"].defect.site.frac_coords,
-            np.array([0.625, 0.625, 0.125]),
+            np.array([0.375, 0.375, 0.375]),
             rtol=1e-2,
         )
 
@@ -3010,12 +3135,18 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
 
     def cd_i_CdTe_supercell_defect_gen_check(self, cd_i_defect_gen):
         self._general_defect_gen_check(cd_i_defect_gen)
+        assert any(  # host symmetry-breaking beyond the local analysis radius (pre-existing Cd_i) detected
+            entry.calculation_metadata.get("host symmetry breaking beyond local radius")
+            for entry in cd_i_defect_gen.defect_entries.values()
+        )
         assert self.cd_i_CdTe_supercell_defect_gen_info in cd_i_defect_gen._defect_generator_info()
         assert cd_i_defect_gen._BilbaoCS_conv_cell_vector_mapping == [0, 1, 2]
         # test attributes:
-        assert not self.structure_matcher.fit(cd_i_defect_gen.primitive_structure, self.prim_cdte)
-        assert not self.structure_matcher.fit(
-            cd_i_defect_gen.primitive_structure, self.CdTe_bulk_supercell
+        assert not StructureMatcher_scan_stol(cd_i_defect_gen.primitive_structure, self.prim_cdte, "fit")
+        assert not StructureMatcher_scan_stol(
+            cd_i_defect_gen.primitive_structure,
+            self.CdTe_bulk_supercell,
+            "fit",
         )
         assert np.allclose(cd_i_defect_gen.supercell_matrix, np.eye(3), atol=1e-3)
         assert np.isclose(cd_i_defect_gen.min_image_distance, 13.88, atol=0.01)
@@ -3089,10 +3220,8 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
                 frac_coords, np.array([0.416667, 0.416667, 0.75]), atol=1e-3
             ) or np.allclose(frac_coords, np.array([0.75, 0.416667, 0.416667]), atol=1e-3)
 
+    @pytest.mark.skipif(not _run_heavy_tests(), reason="Skipping heavy test")
     def test_supercell_w_defect_cd_i_CdTe(self):
-        if not self.heavy_tests:
-            pytest.skip("Skipping heavy test on GH Actions")
-
         # test inputting a defective supercell
         CdTe_defect_gen = DefectsGenerator(self.prim_cdte)
 
@@ -3118,14 +3247,12 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         )  # for testing in test_vasp.py
 
         # don't need to test generate_supercell = False with this one. Already takes long enough as is,
-        # and we've tested the handling of input >10 Å supercells in CdTe tests above
+        # and we've tested the handling of input >10 Å supercells in CdTe tests above
 
+    @pytest.mark.skipif(not _run_heavy_tests(), reason="Skipping heavy test")
     def test_supercell_w_substitution_N_doped_diamond(self):
         # test inputting a large (216-atom) N_C diamond supercell as input, to check oxi_state handling
         # and skipping of interstitial generation:
-        if not self.heavy_tests:
-            pytest.skip("Skipping heavy test on GH Actions")
-
         N_diamond_defect_gen, output, w = self._generate_and_test_no_warnings(
             self.N_doped_diamond_supercell, interstitial_gen_kwargs=False, return_warnings=True
         )
@@ -3136,6 +3263,10 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         assert "_i_" not in output  # no interstitials generated
 
         self._general_defect_gen_check(N_diamond_defect_gen)
+        assert any(  # host symmetry-breaking beyond the local analysis radius (pre-existing N_C) detected
+            entry.calculation_metadata.get("host symmetry breaking beyond local radius")
+            for entry in N_diamond_defect_gen.defect_entries.values()
+        )
 
         # save reduced defect gen to json
         reduced_N_diamond_defect_gen = self._reduce_to_one_defect_each(N_diamond_defect_gen)
@@ -3144,13 +3275,11 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
             f"{data_dir}/N_diamond_defect_gen.json"
         )  # test in test_vasp.py
 
+    @pytest.mark.skipif(not _run_heavy_tests(), reason="Skipping heavy test")
     def test_v_Ga_complex_supercell_mixed_oxi_states(self):
         # test generating (complex) defects in a defect supercell
         # notably, due to (guessed) mixed oxidation / valence states, this previously duplicated O_i
         # defects, but fixed now -- tested here
-        if not self.heavy_tests:
-            pytest.skip("Skipping heavy test on GH Actions")
-
         complex_defect_gen, _output = self._generate_and_test_no_warnings(
             self.Ga2O3_R3c_v_Ga_defect_supercell
         )
@@ -3285,8 +3414,7 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
         zns_defect_gen, output = self._generate_and_test_no_warnings(
             self.non_diagonal_ZnS, charge_state_gen_kwargs={"probability_threshold": 0.1}
         )
-        assert zns_defect_gen.charge_state_gen_kwargs == {"probability_threshold": 0.1}  # check
-        # attribute set
+        assert zns_defect_gen.charge_state_gen_kwargs == {"probability_threshold": 0.1}  # check attr
 
         assert self.zns_defect_gen_info not in output
         for prev_string, new_string in [
@@ -3312,46 +3440,41 @@ Se_i_Td          [0,-1,-2]              [0.500,0.500,0.500]  4b"""
 
         self.zns_defect_gen_check(zns_defect_gen, check_info=False)
 
-        # test adjusting padding with Sb2S2Te6:
-        sb2si2te6_defect_gen, output = self._generate_and_test_no_warnings(
-            self.sb2si2te6, charge_state_gen_kwargs={"padding": 2}
+        # test deprecated `padding` kwarg with Sb2Si2Te6; now ignored with a deprecation warning:
+        sb2si2te6_defect_gen, output, w = self._generate_and_test_no_warnings(
+            self.sb2si2te6, charge_state_gen_kwargs={"padding": 2}, return_warnings=True
         )
+        assert len(w) == 1
+        assert issubclass(w[-1].category, DeprecationWarning)
+        assert "The `padding` option (for vacancy charge state guessing) was removed in doped v4.0" in str(
+            w[-1].message
+        )  # TODO: Remove (all this) in v4.1
         self._general_defect_gen_check(sb2si2te6_defect_gen)
         assert sb2si2te6_defect_gen.structure == self.sb2si2te6
-        assert self.sb2si2te6_defect_gen_info not in output  # changed
-
-        post_vacancy_info_output = self.sb2si2te6_defect_gen_info.split("Substitutions")[1]
-        # after vacancies, the same:
-        assert (
-            post_vacancy_info_output in output
-            or post_vacancy_info_output.replace("0.347", "0.348") in output
+        assert (  # output unchanged from default, as `padding` is ignored:
+            self.sb2si2te6_defect_gen_info in output
+            or self.sb2si2te6_defect_gen_info.replace("0.347", "0.348") in output
         )
-
-        assert (  # different charge states than when max_sites = -1 is used:
-            (
-                """Vacancies    Guessed Charges     Conv. Cell Coords    Wyckoff
------------  ------------------  -------------------  ---------
-v_Si         [+2,+1,0,-1,-2,-3]  [0.000,0.000,0.445]  6c
-v_Sb         [+2,+1,0,-1,-2,-3]  [0.000,0.000,0.166]  6c
-v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
-\n"""
-            )
-            in output
-        )
-
-        assert sb2si2te6_defect_gen.charge_state_gen_kwargs == {"padding": 2}  # check attribute set
+        assert sb2si2te6_defect_gen.charge_state_gen_kwargs == {}  # `padding` popped from kwargs
 
     def test_unknown_oxi_states(self):
         """
-        Test initialising DefectsGenerator with elements that don't have
+        Test initialising |DefectsGenerator| with elements that don't have
         tabulated ICSD oxidation states.
         """
-        CdTe_defect_gen, output = self._generate_and_test_no_warnings(self.prim_cdte, extrinsic="Pt")
+        CdTe_defect_gen, _output = self._generate_and_test_no_warnings(self.prim_cdte, extrinsic="Pt")
         # Pt has no tabulated ICSD oxidation states via pymatgen
         self._general_defect_gen_check(CdTe_defect_gen)
 
-        CdTe_defect_gen, output = self._generate_and_test_no_warnings(self.prim_cdte, extrinsic="Cf")
+        CdTe_defect_gen, _output = self._generate_and_test_no_warnings(self.prim_cdte, extrinsic="Cf")
         self._general_defect_gen_check(CdTe_defect_gen)
+
+        # errors in the oxi state guessing subprocess (here from a dummy species) must still put a result
+        # on the queue, otherwise ``queue.get()`` in the parent process hangs forever:
+        queue = SimpleQueue()
+        na_X = Structure(Lattice.cubic(4), ["Na", DummySpecies("X")], [[0, 0, 0], [0.5, 0.5, 0.5]])
+        _guess_and_set_struct_oxi_states_icsd_prob_process(na_X, queue)
+        assert queue.get() is False
 
     def test_agsbte2(self):
         """
@@ -3360,10 +3483,11 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         In particular, test that defect generation doesn't yield unsorted
         structures.
         """
-        agsbte2_defect_gen_a, output = self._generate_and_test_no_warnings(
-            self.sqs_agsbte2, supercell_gen_kwargs={"min_atoms": 40}  # 48 atoms in input cell
+        agsbte2_defect_gen_a, _output = self._generate_and_test_no_warnings(
+            self.sqs_agsbte2,
+            supercell_gen_kwargs={"min_atoms": 40},  # 48 atoms in input cell
         )
-        agsbte2_defect_gen_b, output = self._generate_and_test_no_warnings(
+        agsbte2_defect_gen_b, _output = self._generate_and_test_no_warnings(
             self.sqs_agsbte2, generate_supercell=False
         )
         # same output regardless of `generate_supercell` because input supercell satisfies constraints
@@ -3395,14 +3519,14 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         """
         # it's a low-symmetry system so don't bother auto-generating supercell, this functionality is
         # sufficiently tested:
-        sn5o6_defect_gen, output = self._generate_and_test_no_warnings(
+        sn5o6_defect_gen, _output = self._generate_and_test_no_warnings(
             self.sn5o6 * 2, generate_supercell=False, min_image_distance=9.70
         )
         self._general_defect_gen_check(sn5o6_defect_gen)
 
         supercell_with_oxi = self.sn5o6 * 2
         supercell_with_oxi.add_oxidation_state_by_element({"Sn": 4, "O": -2})
-        sn5o6_w_oxi_defect_gen, output = self._generate_and_test_no_warnings(
+        sn5o6_w_oxi_defect_gen, _output = self._generate_and_test_no_warnings(
             supercell_with_oxi, generate_supercell=False, min_image_distance=9.70
         )
         for defect_gen, w_oxi in zip(
@@ -3410,6 +3534,24 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         ):
             print(f"Testing Sn5O6 defect_gen with oxi states: {w_oxi}")
             self.Sn5O6_defect_gen_check(defect_gen, manual_oxi=w_oxi)
+
+        # ICSD-probability guessing gives non-integer (mixed-valence average) oxidation states for every
+        # guess here, which previously looped forever; now returns ``False`` (-> fallbacks):
+        for try_without_max_sites in [False, True]:
+            assert _guess_and_set_struct_oxi_states_icsd_prob(self.sn5o6, try_without_max_sites) is False
+
+        # mixed-valence ``bulk_oxi_states`` structure which is equivalent to, but not ``==``, the defect
+        # host -> oxidation states transferred by site mapping (previously always raised an error):
+        from pymatgen.analysis.defects.core import Vacancy as pmg_Vacancy
+
+        shifted_sn5o6 = self.sn5o6.copy()
+        shifted_sn5o6.translate_sites(list(range(len(shifted_sn5o6))), [0.01, 0, 0])
+        v_O = Vacancy._from_pmg_defect(
+            pmg_Vacancy(shifted_sn5o6, shifted_sn5o6[0]),
+            bulk_oxi_states=_guess_and_set_struct_oxi_states(self.sn5o6),  # BVAnalyzer: Sn2+ & Sn3+
+        )
+        assert {str(species) for species in v_O.structure.species} == {"O2-", "Sn2+", "Sn3+"}
+        assert v_O.oxi_state == 2
 
     def Sn5O6_defect_gen_check(self, defect_gen, manual_oxi=False):
         self._general_defect_gen_check(defect_gen)
@@ -3461,7 +3603,7 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         expansion with only 112 atoms and a min periodic image distance > 10 Å
         is possible.
         """
-        liga5o8_defect_gen, output = self._generate_and_test_no_warnings(self.liga5o8)
+        liga5o8_defect_gen, _output = self._generate_and_test_no_warnings(self.liga5o8)
         self._general_defect_gen_check(liga5o8_defect_gen)
 
         assert len(liga5o8_defect_gen.bulk_supercell) == 112
@@ -3477,7 +3619,7 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         which is undesirable. Updated code gives exact same supercell for
         bulk/defect supercells.
         """
-        liga5o8_defect_gen, output = self._generate_and_test_no_warnings(
+        liga5o8_defect_gen, _output = self._generate_and_test_no_warnings(
             self.liga5o8 * 3, generate_supercell=False, interstitial_gen_kwargs=False
         )
         self._general_defect_gen_check(liga5o8_defect_gen)  # tests generate_supercell=False behaviour
@@ -3492,7 +3634,7 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         which is undesirable. Updated code gives exact same supercell for
         bulk/defect supercells.
         """
-        se_defect_gen, output = self._generate_and_test_no_warnings(
+        se_defect_gen, _output = self._generate_and_test_no_warnings(
             self.se_supercell, generate_supercell=False
         )
         self._general_defect_gen_check(se_defect_gen)  # tests generate_supercell=False behaviour
@@ -3511,7 +3653,7 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
             print(f"Testing translated supercell input for {initial_structure.formula}")
             translated_supercell = initial_structure.copy()
             translated_supercell = translate_structure(translated_supercell, vector)
-            defect_gen, output = self._generate_and_test_no_warnings(
+            defect_gen, _output = self._generate_and_test_no_warnings(
                 translated_supercell, generate_supercell=False
             )
             self._general_defect_gen_check(defect_gen)  # tests generate_supercell=False behaviour
@@ -3549,24 +3691,125 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
                             f"{symm_opped_struct.get_space_group_info()}"
                         )
 
-                    defect_gen, output = self._generate_and_test_no_warnings(
+                    defect_gen, _output = self._generate_and_test_no_warnings(
                         symm_opped_struct, generate_supercell=False
                     )
                     self._general_defect_gen_check(defect_gen)  # tests generate_supercell=False behaviour
 
     def test_Si_D_extrinsic(self):
         """
-        Test initialising DefectsGenerator with "D" (deuterium) as an extrinsic
-        species.
+        Test initialising |DefectsGenerator| with "D" (deuterium) as an
+        extrinsic species.
 
         Previously failed as "D" gets renamed to "H" by `pymatgen` under the
         hood, and so wasn't present in `element_list`.
         """
-        Si_defect_gen, output = self._generate_and_test_no_warnings(self.conv_si, extrinsic="D")
+        Si_defect_gen, _output = self._generate_and_test_no_warnings(self.conv_si, extrinsic="D")
         self._general_defect_gen_check(Si_defect_gen)
+        assert {name.rsplit("_", 1)[0] for name in Si_defect_gen.defect_entries} == {
+            "v_Si",
+            "Si_i_D3d",
+            "Si_i_Td",
+            "D_Si",
+            "D_i_D3d_Si1.18",
+            "D_i_D3d_Si2.26",
+            "D_i_Td",
+        }  # including the bond-centre D_i site, as for H
+        assert all(
+            name.startswith(entry.defect.name) for name, entry in Si_defect_gen.defect_entries.items()
+        )
+        # D uses its own chemical potential if given, else that of H:
+        D_Si = Si_defect_gen["D_Si_0"]
+        assert np.isclose(D_Si._get_chempot_term({"Si": -5, "H": -3}), -2)  # μ_Si - μ_D
+        assert np.isclose(D_Si._get_chempot_term({"Si": -5, "H": -3, "D": -3.2}), -1.8)
+        assert sorted(["T", "D", "H"], key=_element_sort_func) == ["H", "D", "T"]  # deterministic order
+        self._save_defect_gen_jsons(Si_defect_gen)
+        self._load_and_test_defect_gen_jsons(Si_defect_gen)
 
         # test DefectsSet initialisation also fine:
         DefectsSet(Si_defect_gen)
+
+        # substitution_elements matches elements exactly, not as name prefixes (T vs Te):
+        CdTe_defect_gen, _output = self._generate_and_test_no_warnings(
+            self.prim_cdte,
+            extrinsic="T",
+            substitution_elements=["T"],
+            vacancy_elements=[],
+            interstitial_gen_kwargs=False,
+        )
+        assert {name.rsplit("_", 1)[0] for name in CdTe_defect_gen.defect_entries} == {"T_Cd", "T_Te"}
+
+        # host named isotopes are treated as their parent element, with a warning (as pymatgen only
+        # partially keeps them, which would otherwise give a mix of D and H defects, e.g. v_D & H_Li):
+        lid = Structure.from_spacegroup("Fm-3m", Lattice.cubic(4.07), ["Li", "D"], [[0, 0, 0], [0.5] * 3])
+        LiD_defect_gen, _stdout, w = _run_func_and_capture_stdout_warnings(DefectsGenerator, lid)
+        assert any("Named isotopes ['D'] in the host structure" in str(warning.message) for warning in w)
+        assert {name.rsplit("_", 1)[0] for name in LiD_defect_gen.defect_entries} == {
+            "v_Li",
+            "v_H",
+            "Li_H",
+            "H_Li",
+            "Li_i_Td",
+            "H_i_Td",
+        }
+
+    def test_input_structure_site_properties(self):
+        r"""
+        Test |DefectsGenerator| with input structures with site properties,
+        such as ``ASE`` ``Atoms`` read from a ``VASP`` ``CONTCAR`` (which has a
+        velocities block, so ``ASE`` sets ``momenta``, which ``pymatgen``
+        converts to ``momenta`` / ``velocities`` site properties), or with
+        ``tags`` or ``selective_dynamics``.
+
+        Site properties other than ``magmom`` are removed, as previously they
+        were carried through to all generated structures, with ``None`` values
+        for new defect sites, giving malformed ``POSCAR``\s and errors when
+        rattling substitution & interstitial supercells (``to_ase_atoms``).
+        """
+        from ase.io import read
+
+        atoms = read(f"{EXAMPLE_DIR}/MgO/Bulk_relax/CONTCAR")
+        assert atoms.has("momenta")  # from CONTCAR velocities block
+        atoms.set_tags([1, 2])
+        structure = Structure.from_ase_atoms(atoms)  # with ``tags`` & ``velocities``/``momenta``
+        sd_magmom_structure = Structure.from_file(f"{EXAMPLE_DIR}/MgO/Bulk_relax/CONTCAR")
+        sd_magmom_structure.add_site_property("selective_dynamics", [[True, True, False], [True] * 3])
+        sd_magmom_structure.add_site_property("magmom", [1.0, 0.0])
+        defect_names = ["Mg_O_0", "Mg_i_Td_0", "v_Mg_0"]  # new-site substitution/interstitial, & vacancy
+
+        for structure_input in [atoms, structure, sd_magmom_structure]:
+            input_site_props = set(getattr(structure_input, "site_properties", {}))
+            mgo_defect_gen, _output = self._generate_and_test_no_warnings(structure_input)
+            for struct in [
+                mgo_defect_gen.structure,
+                mgo_defect_gen.primitive_structure,
+                mgo_defect_gen.bulk_supercell,
+                *(entry.defect_supercell for entry in mgo_defect_gen.values()),
+            ]:
+                assert not set(struct.site_properties) - {"magmom"}
+            assert set(getattr(structure_input, "site_properties", {})) == input_site_props  # unchanged
+            if structure_input is sd_magmom_structure:
+                assert "magmom" in mgo_defect_gen.bulk_supercell.site_properties  # retained
+
+            with tempfile.TemporaryDirectory() as tmp_dir:  # write rattled POSCARs:
+                DefectsSet({name: mgo_defect_gen[name] for name in defect_names}).write_files(
+                    output_path=tmp_dir, positions=True
+                )
+                poscar_paths = [
+                    os.path.join(dirpath, "POSCAR")
+                    for dirpath, _dirnames, filenames in os.walk(tmp_dir)
+                    if "POSCAR" in filenames
+                ]
+                assert all(
+                    any(f"{os.sep}{name}{os.sep}" in path for path in poscar_paths)
+                    for name in defect_names
+                )
+                assert any("_bulk" in path for path in poscar_paths)
+                for path in poscar_paths:
+                    with open(path, encoding="utf-8") as f:
+                        poscar_lines = f.read().splitlines()
+                    num_sites = sum(int(i) for i in poscar_lines[6].split())
+                    assert len(poscar_lines) == 8 + num_sites  # no selective dynamics or velocities
 
     def test_P1_sanity_check(self):
         """
@@ -3575,7 +3818,7 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         from shakenbreak.distortions import rattle
 
         rattled_struc = rattle(self.prim_cdte, 0.25)
-        defect_gen, output = self._generate_and_test_no_warnings(rattled_struc)
+        _defect_gen, output = self._generate_and_test_no_warnings(rattled_struc)
         assert "Note that the detected symmetry of the input structure is P1" in output
 
     def test_cspbcl3_no_generate_supercell(self):
@@ -3588,7 +3831,7 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         matrices (and using ``find_mapping`` rather than ``find_all_mappings``),
         but now fixed.
         """
-        defect_gen, output = self._generate_and_test_no_warnings(
+        defect_gen, _output = self._generate_and_test_no_warnings(
             self.cspbcl3_supercell, generate_supercell=False
         )
         self._general_defect_gen_check(defect_gen)
@@ -3638,9 +3881,9 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         Previously had a minor issue where this could give an output
         bulk supercell with overlapping sites (due to a reordering of the
         transformation matrices). Now fixed, and also safeguarded in
-        ``get_site_mapping_indices`` to prevent duplicate site matches.
+        ``get_site_mappings`` to prevent duplicate site matches.
         """
-        defect_gen, output = self._generate_and_test_no_warnings(
+        defect_gen, _output = self._generate_and_test_no_warnings(
             self.navcdo4_supercell, interstitial_gen_kwargs=False, generate_supercell=False
         )
         self._general_defect_gen_check(defect_gen)
@@ -3683,17 +3926,17 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
     def test_gen_spaced_structure(self):
         """
         Test defect generation in an odd structure where the minimum
-        interatomic distance is very large (15 Å here).
+        interatomic distance is very large (15 Å here).
 
         Originally this failed due to code in ``get_neighbour_distances_and_symbols``
-        assuming interatomic distances < 5 Å. Fixed when this issue was flagged when
+        assuming interatomic distances < 5 Å. Fixed when this issue was flagged when
         generating defects for all structures in the Materials Project in
         https://arxiv.org/abs/2412.19330; then accidentally reverted... Now fixed
         again and tested.
         """
         spaced_struct = Structure(lattice=np.eye(3) * 15, species=["Sb"], coords=[[0, 0, 0]])
 
-        defect_gen, output = self._generate_and_test_no_warnings(spaced_struct)
+        defect_gen, _output = self._generate_and_test_no_warnings(spaced_struct)
         self._general_defect_gen_check(defect_gen)
 
     def test_adsorbate_interstitial_generation_in_low_dimensional_structures(self):
@@ -3732,19 +3975,21 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         self._general_defect_gen_check(defect_gen)
 
         for i in [  # includes adsorbate sites now -- these have been manually checked
+            # the Wyckoff letters distinguish the three distinct C3v axes of this P3m1 slab cell:
+            # 1a = (0,0,z), 1b = (1/3,2/3,z), 1c = (2/3,1/3,z)
             "Na_i_C3v_Cd2.71Te2.71Cd4.25a  [+1,0]             [0.000,0.000,0.501]  1a",
-            "Na_i_C3v_Cd2.71Te2.71Cd4.25b  [+1,0]             [0.667,0.333,0.335]  1a",
-            "Na_i_C3v_Cd2.71Te2.71Cd4.25c  [+1,0]             [0.333,0.667,0.668]  1a",
+            "Na_i_C3v_Cd2.71Te2.71Cd4.25b  [+1,0]             [0.667,0.333,0.335]  1c",
+            "Na_i_C3v_Cd2.71Te2.71Cd4.25c  [+1,0]             [0.333,0.667,0.668]  1b",
             "Na_i_C3v_Cd2.83Te3.27Cd5.42a  [+1,0]             [0.000,0.000,0.564]  1a",
-            "Na_i_C3v_Cd2.83Te3.27Cd5.42b  [+1,0]             [0.667,0.333,0.397]  1a",
-            "Na_i_C3v_Cd4.25Te4.25Cd6.28a  [+1,0]             [0.333,0.667,0.168]  1a",
-            "Na_i_C3v_Cd4.25Te4.25Cd6.28b  [+1,0]             [0.667,0.333,0.835]  1a",
-            "Na_i_C3v_Cd7.57Te7.57Cd8.02   [+1,0]             [0.333,0.667,0.001]  1a",
-            "Na_i_C3v_Cd7.57Te7.57Te8.02   [+1,0]             [0.667,0.333,0.001]  1a",
+            "Na_i_C3v_Cd2.83Te3.27Cd5.42b  [+1,0]             [0.667,0.333,0.397]  1c",
+            "Na_i_C3v_Cd4.25Te4.25Cd6.28a  [+1,0]             [0.333,0.667,0.168]  1b",
+            "Na_i_C3v_Cd4.25Te4.25Cd6.28b  [+1,0]             [0.667,0.333,0.835]  1c",
+            "Na_i_C3v_Cd7.57Te7.57Cd8.02   [+1,0]             [0.333,0.667,0.001]  1b",
+            "Na_i_C3v_Cd7.57Te7.57Te8.02   [+1,0]             [0.667,0.333,0.001]  1c",
             "Na_i_C3v_Te2.00               [+1,0]             [0.000,0.000,0.226]  1a",
             "Na_i_C3v_Te2.83Cd3.27Te5.42a  [+1,0]             [0.000,0.000,0.439]  1a",
-            "Na_i_C3v_Te2.83Cd3.27Te5.42b  [+1,0]             [0.333,0.667,0.606]  1a",
-            "Na_i_C3v_Te3.34               [+1,0]             [0.667,0.333,0.226]  1a",
+            "Na_i_C3v_Te2.83Cd3.27Te5.42b  [+1,0]             [0.333,0.667,0.606]  1b",
+            "Na_i_C3v_Te3.34               [+1,0]             [0.667,0.333,0.226]  1c",
             "Na_i_Cs_Cd2.71Te2.71Cd4.25a   [+1,0]             [0.333,0.167,0.418]  3d",
             "Na_i_Cs_Cd2.71Te2.71Cd4.25b   [+1,0]             [0.167,0.333,0.585]  3d",
             "Na_i_Cs_Te3.06                [+1,0]             [0.500,0.500,0.226]  3d",
@@ -3778,13 +4023,32 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         bcc_distorted_oct_site = "H_i_D4h          [0]                [0.000,0.000,0.500]  6b"
         bcc_D3d_site = "H_i_D3d          [0]                [0.250,0.250,0.250]  8c"
 
-        # by default, only D2d site generated, which relaxes to the stable octahedral site anyway (point
-        # of support for our default settings; https://github.com/SMTG-Bham/doped/issues/140):
+        # by default, D2d site generated (which relaxes to the stable octahedral site anyway; point of
+        # support for our default settings; https://github.com/SMTG-Bham/doped/issues/140), along with the
+        # D3d site, which is the nearest-neighbour bond centre (included by default for hydrogen), and the
+        # (distorted) octahedral D4h site, which is the bond centre of the second-nearest-neighbour Fe-Fe
+        # bonds (2.87 Å, 1.15 x the nearest-neighbour bond length; within the default ``bond_tol`` of 0.2):
+        assert len(defect_gen.defect_entries) == 3
+        assert bcc_default_voronoi_site in output
+        assert bcc_D3d_site in output
+        assert bcc_distorted_oct_site in output
+
+        # only the D2d site without bond-centre sites:
+        defect_gen, output = self._generate_and_test_no_warnings(
+            bcc_fe,
+            generate_supercell=False,
+            interstitial_elements=["H"],
+            substitution_elements=[],
+            vacancy_elements=[],
+            neutral_only=True,
+            interstitial_gen_kwargs={"include_bond_centres": False},
+            min_image_distance=2.86,
+        )
         assert len(defect_gen.defect_entries) == 1
         assert bcc_default_voronoi_site in output
 
         # test enforcing inclusion of unique Wyckoff positions; canonical distorted octahedral site now
-        # included, along with D3d site:
+        # included, along with D3d site (not duplicated by the equivalent bond-centre site):
         defect_gen, output = self._generate_and_test_no_warnings(
             bcc_fe,
             generate_supercell=False,
@@ -3806,7 +4070,10 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         # distorted-octahedral D4h site has max coordination/symmetry; 1.43 Å distance to host, and is
         # 0.72 Å from the Voronoi site which has max distance-to-host of 1.6 Å (0.17 Å more), and so they
         # are within the clustering range with the default ``clustering_tol`` of 0.8 Å (indeed they relax
-        # to the same site as expected), so D2d site only preferred when symm_pref_dist_factor is >= 90%
+        # to the same site as expected), so D2d site only preferred when symm_pref_dist_factor is >= 90%.
+        # Bond-centre sites are excluded here, as otherwise the D4h site is re-added as the bond centre of
+        # the second-nearest-neighbour Fe-Fe bonds (bond-centre sites being added after site grouping, and
+        # so unaffected by ``symm_pref_dist_factor``; giving the same 3 sites as the default case above):
         defect_gen, output = self._generate_and_test_no_warnings(
             bcc_fe,
             generate_supercell=False,
@@ -3814,7 +4081,11 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
             substitution_elements=[],
             vacancy_elements=[],
             neutral_only=True,
-            interstitial_gen_kwargs={"include_unique_wyckoffs": True, "symm_pref_dist_factor": 0.9},
+            interstitial_gen_kwargs={
+                "include_unique_wyckoffs": True,
+                "symm_pref_dist_factor": 0.9,
+                "include_bond_centres": False,
+            },
             min_image_distance=2.86,
         )
 
@@ -3822,3 +4093,45 @@ v_Te         [+2,+1,0,-1,-2]     [0.332,0.001,0.260]  18f
         assert bcc_default_voronoi_site in output
         assert bcc_D3d_site in output
         assert bcc_distorted_oct_site not in output
+
+    def test_bond_centre_interstitial_sites(self):
+        """
+        Test generation of bond-centre interstitial sites, which are included
+        by default for hydrogen interstitials.
+        """
+        prim_si = self.conv_si.get_primitive_structure()
+        bond_centre_sites = get_bond_centre_sites(prim_si)
+        assert len(bond_centre_sites) == 1  # single Si-Si bond-centre site
+        bond_centre_fpos, multiplicity, equiv_fpos = bond_centre_sites[0]
+        assert multiplicity == len(equiv_fpos) == 4  # 4 bonds per 2-atom primitive cell
+        assert np.allclose(  # midpoint of Si-Si bond:
+            prim_si.lattice.get_all_distances(bond_centre_fpos, prim_si.frac_coords), min_dist(prim_si) / 2
+        )
+        n_voronoi_sites = len(get_interstitial_sites(prim_si, min_dist=0.5))
+        assert len(get_interstitial_sites(prim_si, min_dist=0.5, include_bond_centres=True)) == (
+            n_voronoi_sites + 1
+        )
+
+        # ``bond_tol`` is passed through to ``get_bond_centre_sites``; in Sb2Se3, the default (0.2) also
+        # includes the (intra-ribbon) 2.96 Å Sb-Se bond, which is excluded with ``bond_tol=0.1``:
+        prim_sb2se3 = Structure.from_file(
+            f"{data_dir}/Sb2Se3_bulk_supercell_POSCAR"
+        ).get_primitive_structure()
+        assert len(get_bond_centre_sites(prim_sb2se3)) == 5
+        assert len(get_bond_centre_sites(prim_sb2se3, bond_tol=0.1)) == 4
+        assert len(get_interstitial_sites(prim_sb2se3, min_dist=0.5, include_bond_centres=True)) == (
+            len(get_interstitial_sites(prim_sb2se3, min_dist=0.5, include_bond_centres=True, bond_tol=0.1))
+            + 1
+        )
+
+        # included by default for hydrogen in ``DefectsGenerator``, but not for other elements (here Li):
+        defect_gen, output = self._generate_and_test_no_warnings(
+            self.conv_si,
+            extrinsic=["H", "Li"],
+            substitution_elements=[],
+            vacancy_elements=[],
+            neutral_only=True,
+        )
+        assert "H_i_D3d_Si1.18_0" in defect_gen.defect_entries
+        assert output.count("[0.125,0.125,0.125]  16c") == 1  # bond-centre site for H_i only
+        assert len(defect_gen.defect_entries) == 3 * n_voronoi_sites + 1  # Si_i, Li_i & H_i (+bond centre)
